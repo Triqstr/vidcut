@@ -1,0 +1,10 @@
+[package]
+name = "vidcut"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ges = { version = "0.25", package = "gstreamer-editing-services", features = ["v1_22"] }
+gst = { version = "0.25", package = "gstreamer" }
+gst-plugin-gtk4 = "0.15"
+gtk = { version = "0.11", package = "gtk4", features = ["v4_12"] }
