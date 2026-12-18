@@ -39,13 +39,15 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 - **Export MP4…** (Ctrl+E) writes the finished video: H.264 picture and AAC
   sound, at the size and frame rate of the first video clip.
 
-## Coming next
+## Installing on Sparky / Debian
 
-- A .deb package for Sparky Linux
+Install the package; apt pulls in everything it needs:
 
-## Running it on Sparky / Debian
+    sudo apt install ./vidcut_0.1.0_amd64.deb
 
-Libraries needed at run time:
+VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
+
+Without the package, these libraries are needed at run time:
 
     sudo apt install libgtk-4-1 libges-1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
 
@@ -63,3 +65,9 @@ Build and run:
 Run the tests (they use the small clips in `tests/media`):
 
     cargo test
+
+Build the .deb package (needs `sudo apt install dpkg-dev`):
+
+    ./packaging/build-deb.sh
+
+The package lands in `target/`.

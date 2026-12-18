@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=VidCut
+GenericName=Video Editor
+Comment=Cut and join MP4 video and MP3 audio
+Exec=vidcut %F
+Icon=io.github.triqstr.VidCut
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=video/mp4;audio/mpeg;application/x-vidcut-project;
+Keywords=video;editor;cut;trim;mp4;mp3;
+StartupNotify=true
