@@ -1,4 +1,6 @@
-mod project;
+mod engine;
+mod model;
+mod timeline_view;
 mod window;
 
 use gtk::prelude::*;

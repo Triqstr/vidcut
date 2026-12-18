@@ -1,6 +1,6 @@
-//! The main window: import button, video preview, play/pause, seek bar and clip list.
+//! The main window: preview, transport, editing toolbar and timeline.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -9,9 +9,18 @@ use ges::prelude::*;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
-use crate::project::{MediaKind, Project, format_time};
+use crate::engine::{self, Engine};
+use crate::model::{EditResult, Model, Ns, SECOND, format_time};
+use crate::timeline_view::{self as tv, Hit, ViewState};
 
-const CSS: &str = ".preview { background-color: black; }";
+const CSS: &str = "
+.preview { background-color: black; }
+.status { padding: 2px 8px; }
+";
+
+const HINT: &str = "Click a clip to select it (Ctrl+click for more). \
+S cuts at the red line, U ungroups sound from video, Delete removes. \
+I and O mark a range, X deletes it.";
 
 #[derive(Clone)]
 pub struct VidCutWindow {
@@ -20,25 +29,64 @@ pub struct VidCutWindow {
 
 struct Inner {
     window: gtk::ApplicationWindow,
-    project: Project,
+    engine: RefCell<Engine>,
+    model: RefCell<Model>,
+    view: RefCell<ViewState>,
     pipeline: ges::Pipeline,
+    actions: gio::SimpleActionGroup,
     play_button: gtk::Button,
-    scale: gtk::Scale,
     time_label: gtk::Label,
-    clip_list: gtk::ListBox,
+    area: gtk::DrawingArea,
+    scroller: gtk::ScrolledWindow,
+    status: gtk::Label,
     playing: Cell<bool>,
-    _bus_watch: std::cell::OnceCell<gst::bus::BusWatchGuard>,
+    /// The pipeline has been started (it stays stopped while the project is empty).
+    started: Cell<bool>,
+    /// Dragging along the ruler: where the drag began.
+    scrub_from: Cell<Option<(f64, f64)>>,
+    bus_watch: OnceCell<gst::bus::BusWatchGuard>,
 }
+
+/// Every action: name, shortcuts, what it does.
+type Handler = fn(&VidCutWindow);
+const ACTIONS: &[(&str, &[&str], Handler)] = &[
+    ("import", &["<Control>i"], |w| w.choose_files()),
+    ("play", &["space"], |w| w.toggle_play()),
+    ("split", &["s"], |w| w.split()),
+    ("ungroup", &["u"], |w| w.ungroup()),
+    ("delete", &["Delete", "BackSpace"], |w| w.delete()),
+    ("ripple", &["<Shift>Delete", "<Shift>BackSpace"], |w| {
+        w.ripple_delete()
+    }),
+    ("mark-in", &["i"], |w| w.mark(true)),
+    ("mark-out", &["o"], |w| w.mark(false)),
+    ("delete-range", &["x"], |w| w.delete_range()),
+    ("close-gaps", &["g"], |w| w.close_all_gaps()),
+    ("undo", &["<Control>z"], |w| w.undo(true)),
+    ("redo", &["<Control><Shift>z", "<Control>y"], |w| {
+        w.undo(false)
+    }),
+    ("zoom-in", &["plus", "equal", "KP_Add"], |w| w.zoom(1.5)),
+    ("zoom-out", &["minus", "KP_Subtract"], |w| w.zoom(1.0 / 1.5)),
+    ("zoom-fit", &["0"], |w| w.zoom_fit()),
+    ("home", &["Home"], |w| w.seek(0)),
+    ("end", &["End"], |w| w.seek_end()),
+    ("back", &["Left"], |w| w.step(-1.0)),
+    ("forward", &["Right"], |w| w.step(1.0)),
+    ("back-small", &["<Shift>Left"], |w| w.step(-0.04)),
+    ("forward-small", &["<Shift>Right"], |w| w.step(0.04)),
+    ("clear", &["Escape"], |w| w.clear_selection()),
+];
 
 impl VidCutWindow {
     pub fn new(app: &gtk::Application) -> Self {
         load_css();
-        let project = Project::new();
+        let engine = Engine::new();
 
         // Playback pipeline. The video goes to a GTK picture through gtk4paintablesink.
         let pipeline = ges::Pipeline::new();
         pipeline
-            .set_timeline(project.timeline())
+            .set_timeline(engine.timeline())
             .expect("a new pipeline always accepts a timeline");
         let picture = gtk::Picture::builder()
             .hexpand(true)
@@ -55,61 +103,139 @@ impl VidCutWindow {
             Err(e) => eprintln!("vidcut: no video preview: {e}"),
         }
 
-        // Header bar with the Import button.
-        let import_button = gtk::Button::builder()
-            .label("Import…")
-            .tooltip_text("Add MP4 video or MP3 audio files (Ctrl+I)")
-            .build();
+        // Header bar: Import, Undo, Redo.
         let header = gtk::HeaderBar::new();
-        header.pack_start(&import_button);
+        header.pack_start(&text_button(
+            "Import…",
+            "vc.import",
+            "Add MP4 or MP3 files (Ctrl+I)",
+        ));
+        header.pack_end(&icon_button(
+            "edit-redo-symbolic",
+            "vc.redo",
+            "Redo (Ctrl+Shift+Z)",
+        ));
+        header.pack_end(&icon_button(
+            "edit-undo-symbolic",
+            "vc.undo",
+            "Undo (Ctrl+Z)",
+        ));
 
-        // Transport row: play/pause, seek bar, time.
-        let play_button = gtk::Button::builder()
-            .icon_name("media-playback-start-symbolic")
-            .tooltip_text("Play")
-            .sensitive(false)
-            .build();
-        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.1);
-        scale.set_hexpand(true);
-        scale.set_draw_value(false);
-        scale.set_sensitive(false);
+        // Transport and editing toolbar.
+        let play_button = icon_button("media-playback-start-symbolic", "vc.play", "Play (Space)");
         let time_label = gtk::Label::new(Some("0:00.0 / 0:00.0"));
         time_label.add_css_class("numeric");
-        let transport = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        transport.set_margin_start(8);
-        transport.set_margin_end(8);
-        transport.append(&play_button);
-        transport.append(&scale);
-        transport.append(&time_label);
-
-        // Clip list.
-        let clip_list = gtk::ListBox::new();
-        clip_list.set_selection_mode(gtk::SelectionMode::None);
-        clip_list.set_placeholder(Some(
-            &gtk::Label::builder()
-                .label("Import an MP4 or MP3 file, or drop files here.")
-                .margin_top(12)
-                .margin_bottom(12)
-                .css_classes(["dim-label"])
-                .build(),
+        time_label.set_width_chars(15);
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        bar.set_margin_start(6);
+        bar.set_margin_end(6);
+        bar.append(&icon_button(
+            "media-skip-backward-symbolic",
+            "vc.home",
+            "Go to start (Home)",
         ));
-        let clip_scroll = gtk::ScrolledWindow::builder()
-            .child(&clip_list)
-            .min_content_height(140)
-            .hscrollbar_policy(gtk::PolicyType::Never)
+        bar.append(&play_button);
+        bar.append(&time_label);
+        bar.append(&separator());
+        for (label, action, tip) in [
+            (
+                "Cut",
+                "vc.split",
+                "Cut the selected clips, or every clip, at the red line (S)",
+            ),
+            (
+                "Ungroup",
+                "vc.ungroup",
+                "Separate the sound from the selected video (U)",
+            ),
+            (
+                "Delete",
+                "vc.delete",
+                "Delete the selected clips, or close the selected empty space (Delete)",
+            ),
+            (
+                "Delete + close",
+                "vc.ripple",
+                "Delete the selected clips and close the space they leave (Shift+Delete)",
+            ),
+        ] {
+            bar.append(&text_button(label, action, tip));
+        }
+        bar.append(&separator());
+        for (label, action, tip) in [
+            (
+                "Mark in",
+                "vc.mark-in",
+                "Mark the start of a range at the red line (I)",
+            ),
+            (
+                "Mark out",
+                "vc.mark-out",
+                "Mark the end of a range at the red line (O)",
+            ),
+            (
+                "Delete range",
+                "vc.delete-range",
+                "Cut out the marked range from every track and close it up (X)",
+            ),
+        ] {
+            bar.append(&text_button(label, action, tip));
+        }
+        bar.append(&separator());
+        bar.append(&text_button(
+            "Close gaps",
+            "vc.close-gaps",
+            "Remove empty space where every track is empty (G)",
+        ));
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        bar.append(&spacer);
+        bar.append(&icon_button(
+            "zoom-out-symbolic",
+            "vc.zoom-out",
+            "Zoom out (-)",
+        ));
+        bar.append(&icon_button(
+            "zoom-fit-best-symbolic",
+            "vc.zoom-fit",
+            "Fit the whole edit (0)",
+        ));
+        bar.append(&icon_button(
+            "zoom-in-symbolic",
+            "vc.zoom-in",
+            "Zoom in (+)",
+        ));
+
+        // Timeline.
+        let area = gtk::DrawingArea::new();
+        area.set_content_height(tv::height());
+        area.set_content_width(800);
+        let scroller = gtk::ScrolledWindow::builder()
+            .child(&area)
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_height(tv::height())
             .build();
 
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        content.set_margin_bottom(8);
+        let status = gtk::Label::builder()
+            .label(HINT)
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["dim-label", "status"])
+            .build();
+
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        content.set_margin_bottom(4);
         content.append(&picture);
-        content.append(&transport);
-        content.append(&clip_scroll);
+        content.append(&bar);
+        content.append(&scroller);
+        content.append(&status);
 
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title("VidCut")
-            .default_width(960)
-            .default_height(720)
+            .default_width(1100)
+            .default_height(780)
             .titlebar(&header)
             .child(&content)
             .build();
@@ -117,18 +243,26 @@ impl VidCutWindow {
         let this = VidCutWindow {
             inner: Rc::new(Inner {
                 window,
-                project,
+                engine: RefCell::new(engine),
+                model: RefCell::new(Model::new()),
+                view: RefCell::new(ViewState::default()),
                 pipeline,
+                actions: gio::SimpleActionGroup::new(),
                 play_button,
-                scale,
                 time_label,
-                clip_list,
+                area,
+                scroller,
+                status,
                 playing: Cell::new(false),
-                _bus_watch: std::cell::OnceCell::new(),
+                started: Cell::new(false),
+                scrub_from: Cell::new(None),
+                bus_watch: OnceCell::new(),
             }),
         };
-
-        this.connect_signals(&import_button);
+        this.connect_actions();
+        this.connect_timeline();
+        this.connect_misc();
+        this.update_actions();
         this
     }
 
@@ -144,61 +278,125 @@ impl VidCutWindow {
         w.upgrade().map(|inner| VidCutWindow { inner })
     }
 
-    fn connect_signals(&self, import_button: &gtk::Button) {
+    fn connect_actions(&self) {
+        let inner = &self.inner;
+        // Capture phase: the window sees the keys before a focused button
+        // could swallow Space. The window has no text fields, so this is safe.
+        let shortcuts = gtk::ShortcutController::new();
+        shortcuts.set_propagation_phase(gtk::PropagationPhase::Capture);
+        for &(name, accels, handler) in ACTIONS {
+            let action = gio::SimpleAction::new(name, None);
+            let w = self.weak();
+            action.connect_activate(move |_, _| {
+                if let Some(this) = Self::from_weak(&w) {
+                    handler(&this);
+                }
+            });
+            inner.actions.add_action(&action);
+            for accel in accels {
+                shortcuts.add_shortcut(gtk::Shortcut::new(
+                    gtk::ShortcutTrigger::parse_string(accel),
+                    Some(gtk::NamedAction::new(&format!("vc.{name}"))),
+                ));
+            }
+        }
+        inner.window.insert_action_group("vc", Some(&inner.actions));
+        inner.window.add_controller(shortcuts);
+    }
+
+    fn connect_timeline(&self) {
         let inner = &self.inner;
 
         let w = self.weak();
-        import_button.connect_clicked(move |_| {
+        inner.area.set_draw_func(move |_, cr, width, height| {
             if let Some(this) = Self::from_weak(&w) {
-                this.choose_files();
+                let inner = &this.inner;
+                let mut view = inner.view.borrow_mut();
+                let hadj = inner.scroller.hadjustment();
+                view.scroll_x = hadj.value();
+                view.visible_w = hadj.page_size().max(1.0);
+                tv::draw(
+                    cr,
+                    width as f64,
+                    height as f64,
+                    &inner.model.borrow(),
+                    &view,
+                );
             }
         });
+        // Redraw while scrolling so the lane names stay put.
+        let area = inner.area.downgrade();
+        inner
+            .scroller
+            .hadjustment()
+            .connect_value_changed(move |_| {
+                if let Some(a) = area.upgrade() {
+                    a.queue_draw();
+                }
+            });
 
+        // Clicks: select clips or empty space, or move the red line on the ruler.
+        let click = gtk::GestureClick::new();
         let w = self.weak();
-        inner.play_button.connect_clicked(move |_| {
-            if let Some(this) = Self::from_weak(&w) {
-                this.toggle_play();
-            }
+        click.connect_pressed(move |g, _, x, y| {
+            let Some(this) = Self::from_weak(&w) else {
+                return;
+            };
+            let ctrl = g
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK);
+            this.on_click(x, y, ctrl);
         });
+        inner.area.add_controller(click);
 
+        // Dragging on the ruler scrubs.
+        let drag = gtk::GestureDrag::new();
         let w = self.weak();
-        inner.scale.connect_change_value(move |_, _, value| {
+        drag.connect_drag_begin(move |_, x, y| {
             if let Some(this) = Self::from_weak(&w) {
-                this.seek(gst::ClockTime::from_nseconds((value.max(0.0) * 1e9) as u64));
+                let on_ruler = y < tv::RULER_H;
+                this.inner.scrub_from.set(on_ruler.then_some((x, y)));
             }
-            glib::Propagation::Proceed
         });
+        let w = self.weak();
+        drag.connect_drag_update(move |_, dx, _| {
+            if let Some(this) = Self::from_weak(&w)
+                && let Some((x, _)) = this.inner.scrub_from.get()
+            {
+                let t = this.inner.view.borrow().t_of(x + dx);
+                this.seek(t);
+            }
+        });
+        let w = self.weak();
+        drag.connect_drag_end(move |_, _, _| {
+            if let Some(this) = Self::from_weak(&w) {
+                this.inner.scrub_from.set(None);
+            }
+        });
+        inner.area.add_controller(drag);
 
-        // Keyboard shortcuts: Ctrl+I imports, Space plays/pauses.
-        let actions = gio::SimpleActionGroup::new();
-        let import = gio::SimpleAction::new("import", None);
+        // Mouse wheel scrolls sideways; Ctrl+wheel zooms.
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
         let w = self.weak();
-        import.connect_activate(move |_, _| {
-            if let Some(this) = Self::from_weak(&w) {
-                this.choose_files();
+        scroll.connect_scroll(move |c, dx, dy| {
+            let Some(this) = Self::from_weak(&w) else {
+                return glib::Propagation::Proceed;
+            };
+            if c.current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK)
+            {
+                this.zoom(if dy < 0.0 { 1.25 } else { 0.8 });
+            } else {
+                let hadj = this.inner.scroller.hadjustment();
+                hadj.set_value(hadj.value() + (dx + dy) * 40.0);
             }
+            glib::Propagation::Stop
         });
-        let play = gio::SimpleAction::new("play", None);
-        let w = self.weak();
-        play.connect_activate(move |_, _| {
-            if let Some(this) = Self::from_weak(&w) {
-                this.toggle_play();
-            }
-        });
-        actions.add_action(&import);
-        actions.add_action(&play);
-        inner.window.insert_action_group("vc", Some(&actions));
-        let shortcuts = gtk::ShortcutController::new();
-        // Capture phase: the window sees the keys before a focused button
-        // could swallow Space. The window has no text fields, so this is safe.
-        shortcuts.set_propagation_phase(gtk::PropagationPhase::Capture);
-        for (accel, action) in [("<Control>i", "vc.import"), ("space", "vc.play")] {
-            shortcuts.add_shortcut(gtk::Shortcut::new(
-                gtk::ShortcutTrigger::parse_string(accel),
-                Some(gtk::NamedAction::new(action)),
-            ));
-        }
-        inner.window.add_controller(shortcuts);
+        inner.area.add_controller(scroll);
+    }
+
+    fn connect_misc(&self) {
+        let inner = &self.inner;
 
         // Drag files from the file manager onto the window.
         let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
@@ -226,11 +424,11 @@ impl VidCutWindow {
                 glib::ControlFlow::Continue
             })
             .expect("only one bus watch is added");
-        let _ = inner._bus_watch.set(guard);
+        let _ = inner.bus_watch.set(guard);
 
-        // Refresh the seek bar and time ten times a second.
+        // Follow playback twenty times a second.
         let w = self.weak();
-        glib::timeout_add_local(Duration::from_millis(100), move || {
+        glib::timeout_add_local(Duration::from_millis(50), move || {
             match Self::from_weak(&w) {
                 Some(this) => {
                     this.update_position();
@@ -241,7 +439,7 @@ impl VidCutWindow {
         });
 
         // The window owns this object until it closes; then playback stops and it is freed.
-        let keep_alive = std::cell::RefCell::new(Some(self.clone()));
+        let keep_alive = RefCell::new(Some(self.clone()));
         inner.window.connect_close_request(move |_| {
             if let Some(this) = keep_alive.take() {
                 let _ = this.inner.pipeline.set_state(gst::State::Null);
@@ -249,6 +447,8 @@ impl VidCutWindow {
             glib::Propagation::Proceed
         });
     }
+
+    // ----- Importing -----
 
     fn choose_files(&self) {
         let media = gtk::FileFilter::new();
@@ -289,74 +489,324 @@ impl VidCutWindow {
         );
     }
 
-    /// Adds files to the project, then shows the first frame.
-    ///
-    /// All files are added before the preview starts, because changing the
-    /// timeline while the preview is still loading can stall it.
+    /// Adds files at the end of their tracks.
     pub fn import_files(&self, paths: &[PathBuf]) {
-        let inner = &self.inner;
         let mut errors = Vec::new();
+        let mut added = 0;
         for path in paths {
-            if let Err(msg) = self.import_one(path) {
-                errors.push(msg);
+            match self.import_one(path) {
+                Ok(()) => added += 1,
+                Err(msg) => errors.push(msg),
             }
+        }
+        if added > 0 {
+            self.after_edit();
+            self.zoom_fit();
+            self.set_status(&format!("Imported {added} file(s). {HINT}"));
         }
         if !errors.is_empty() {
             self.show_error("Could not import file", &errors.join("\n"));
         }
-        if inner.project.is_empty() {
-            return;
-        }
-        if !inner.playing.get() {
-            let _ = inner.pipeline.set_state(gst::State::Paused);
-        }
-        inner.play_button.set_sensitive(true);
-        inner.scale.set_sensitive(true);
-        self.update_position();
     }
 
-    /// Adds one file to the project and shows it in the clip list.
     fn import_one(&self, path: &Path) -> Result<(), String> {
         let inner = &self.inner;
-        let clip = inner.project.import(path)?;
-
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        row.set_margin_start(8);
-        row.set_margin_end(8);
-        row.set_margin_top(4);
-        row.set_margin_bottom(4);
-        let (icon, layer) = match clip.kind {
-            MediaKind::Video => ("video-x-generic", "Video"),
-            MediaKind::Audio => ("audio-x-generic", "Audio"),
-        };
-        row.append(&gtk::Image::from_icon_name(icon));
-        let name = clip
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let name_label = gtk::Label::builder()
-            .label(&name)
-            .xalign(0.0)
-            .hexpand(true)
-            .ellipsize(gtk::pango::EllipsizeMode::Middle)
-            .build();
-        row.append(&name_label);
-        let info = gtk::Label::new(Some(&format!(
-            "{layer} track · starts {} · length {}",
-            format_time(clip.start),
-            format_time(clip.duration)
-        )));
-        info.add_css_class("dim-label");
-        info.add_css_class("numeric");
-        row.append(&info);
-        inner.clip_list.append(&row);
+        let source = inner.engine.borrow_mut().probe(path)?;
+        let (uri, has_audio) = (source.uri.clone(), source.has_audio);
+        let index = inner.model.borrow_mut().add_source(source);
+        inner.model.borrow_mut().append(index)?;
+        if has_audio && !inner.view.borrow().peaks.contains_key(&index) {
+            self.load_waveform(index, uri);
+        }
         Ok(())
     }
 
+    /// Reads the sound in the background and draws it when ready.
+    fn load_waveform(&self, index: usize, uri: String) {
+        let w = self.weak();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || engine::waveform(&uri)).await;
+            let Some(this) = Self::from_weak(&w) else {
+                return;
+            };
+            match result {
+                Ok(Ok(peaks)) => {
+                    this.inner
+                        .view
+                        .borrow_mut()
+                        .peaks
+                        .insert(index, Rc::new(peaks));
+                    this.inner.area.queue_draw();
+                }
+                Ok(Err(e)) => eprintln!("vidcut: no waveform: {e}"),
+                Err(_) => eprintln!("vidcut: waveform reader stopped"),
+            }
+        });
+    }
+
+    // ----- Editing -----
+
+    /// Runs an edit; on success refreshes playback and the timeline, otherwise shows why not.
+    fn run_edit(
+        &self,
+        done: &str,
+        f: impl FnOnce(&mut Model, &ViewState) -> EditResult<()>,
+    ) -> bool {
+        let result = {
+            let view = self.inner.view.borrow();
+            f(&mut self.inner.model.borrow_mut(), &view)
+        };
+        match result {
+            Ok(()) => {
+                self.after_edit();
+                self.set_status(done);
+                true
+            }
+            Err(msg) => {
+                self.set_status(&msg);
+                false
+            }
+        }
+    }
+
+    fn selection(&self) -> Vec<u64> {
+        self.inner.view.borrow().selection.clone()
+    }
+
+    fn split(&self) {
+        let ids = self.selection();
+        self.run_edit("Cut at the red line.", |m, v| {
+            m.split(&ids, v.playhead).map(|_| ())
+        });
+    }
+
+    fn ungroup(&self) {
+        let ids = self.selection();
+        self.run_edit(
+            "Sound separated. Select the video or the sound and press Delete to remove it.",
+            |m, _| m.ungroup(&ids).map(|_| ()),
+        );
+    }
+
+    fn delete(&self) {
+        let gap = self.inner.view.borrow().gap;
+        if let Some((lane, a, _)) = gap {
+            self.run_edit("Empty space closed.", |m, _| m.close_gap(lane, a));
+            return;
+        }
+        let ids = self.selection();
+        self.run_edit(
+            "Deleted. Click the empty space and press Delete to close it up.",
+            |m, _| m.delete(&ids),
+        );
+    }
+
+    fn ripple_delete(&self) {
+        let ids = self.selection();
+        self.run_edit("Deleted and closed up.", |m, _| m.ripple_delete(&ids));
+    }
+
+    fn mark(&self, start: bool) {
+        let range = {
+            let mut view = self.inner.view.borrow_mut();
+            let t = view.playhead;
+            if start {
+                view.mark_in = Some(t);
+            } else {
+                view.mark_out = Some(t);
+            }
+            view.marked_range()
+        };
+        match range {
+            Some((a, b)) => self.set_status(&format!(
+                "Marked {} to {}. Press X to delete it from every track.",
+                format_time(a),
+                format_time(b)
+            )),
+            None => self.set_status("Now move the red line and mark the other end."),
+        }
+        self.update_actions();
+        self.inner.area.queue_draw();
+    }
+
+    fn delete_range(&self) {
+        let Some((a, b)) = self.inner.view.borrow().marked_range() else {
+            self.set_status("Mark a start (I) and an end (O) first.");
+            return;
+        };
+        if self.run_edit("Range deleted and closed up.", |m, _| m.delete_range(a, b)) {
+            {
+                let mut view = self.inner.view.borrow_mut();
+                (view.mark_in, view.mark_out) = (None, None);
+            }
+            self.update_actions();
+            self.seek(a);
+        }
+    }
+
+    fn close_all_gaps(&self) {
+        self.run_edit("Empty space removed.", |m, _| m.close_all_gaps());
+    }
+
+    fn undo(&self, undo: bool) {
+        let changed = {
+            let mut m = self.inner.model.borrow_mut();
+            if undo { m.undo() } else { m.redo() }
+        };
+        if changed {
+            self.after_edit();
+            self.set_status(if undo { "Undone." } else { "Redone." });
+        }
+    }
+
+    fn clear_selection(&self) {
+        {
+            let mut view = self.inner.view.borrow_mut();
+            view.selection.clear();
+            view.gap = None;
+            (view.mark_in, view.mark_out) = (None, None);
+        }
+        self.update_actions();
+        self.set_status(HINT);
+        self.inner.area.queue_draw();
+    }
+
+    /// Brings playback and the timeline in line with the model after any change.
+    fn after_edit(&self) {
+        let inner = &self.inner;
+        let was_playing = inner.playing.get();
+        if was_playing {
+            let _ = inner.pipeline.set_state(gst::State::Paused);
+        }
+        let result = inner.engine.borrow_mut().sync(&inner.model.borrow());
+        if let Err(e) = result {
+            self.show_error("Playback could not be updated", &e);
+        }
+
+        // Forget selections that no longer exist.
+        let (empty, duration) = {
+            let model = inner.model.borrow();
+            let mut view = inner.view.borrow_mut();
+            view.selection.retain(|&id| model.clip(id).is_some());
+            view.gap = None;
+            view.playhead = view.playhead.min(model.duration());
+            (model.is_empty(), model.duration())
+        };
+
+        if empty {
+            let _ = inner.pipeline.set_state(gst::State::Null);
+            inner.started.set(false);
+            self.set_playing(false);
+        } else if !inner.started.get() {
+            // First frame. Everything is added before this, because changing
+            // the timeline while the preview is still loading can stall it.
+            let _ = inner.pipeline.set_state(gst::State::Paused);
+            inner.started.set(true);
+        } else {
+            let t = inner.view.borrow().playhead;
+            self.seek(t);
+            if was_playing && t < duration {
+                let _ = inner.pipeline.set_state(gst::State::Playing);
+            } else {
+                self.set_playing(false);
+            }
+        }
+        self.show_time();
+        self.resize_timeline();
+        self.update_actions();
+        inner.area.queue_draw();
+    }
+
+    /// Greys out what can't be done right now.
+    fn update_actions(&self) {
+        let inner = &self.inner;
+        let model = inner.model.borrow();
+        let view = inner.view.borrow();
+        let has = !model.is_empty();
+        let selected = !view.selection.is_empty();
+        let linked = view
+            .selection
+            .iter()
+            .any(|&id| model.clip(id).is_some_and(|c| c.linked));
+        let enable = |name: &str, on: bool| {
+            if let Some(a) = inner
+                .actions
+                .lookup_action(name)
+                .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+            {
+                a.set_enabled(on);
+            }
+        };
+        for name in [
+            "play",
+            "split",
+            "mark-in",
+            "mark-out",
+            "close-gaps",
+            "home",
+            "end",
+            "back",
+            "forward",
+            "back-small",
+            "forward-small",
+            "zoom-fit",
+        ] {
+            enable(name, has);
+        }
+        enable("ungroup", linked);
+        enable("delete", selected || view.gap.is_some());
+        enable("ripple", selected);
+        enable("delete-range", view.marked_range().is_some());
+        enable("undo", model.can_undo());
+        enable("redo", model.can_redo());
+    }
+
+    fn on_click(&self, x: f64, y: f64, ctrl: bool) {
+        let hit = tv::hit(&self.inner.model.borrow(), &self.inner.view.borrow(), x, y);
+        match hit {
+            Hit::Ruler(t) => {
+                self.seek(t);
+                return;
+            }
+            Hit::Clip(id) => {
+                let mut view = self.inner.view.borrow_mut();
+                view.gap = None;
+                if ctrl {
+                    if let Some(i) = view.selection.iter().position(|&s| s == id) {
+                        view.selection.remove(i);
+                    } else {
+                        view.selection.push(id);
+                    }
+                } else {
+                    view.selection = vec![id];
+                }
+            }
+            Hit::Empty(lane, t) => {
+                let gap = self.inner.model.borrow().gap_at(lane, t);
+                {
+                    let mut view = self.inner.view.borrow_mut();
+                    view.selection.clear();
+                    view.gap = gap.map(|(a, b)| (lane, a, b));
+                }
+                if gap.is_some() {
+                    self.set_status("Empty space selected. Press Delete to close it up.");
+                }
+            }
+            Hit::Nothing => {
+                let mut view = self.inner.view.borrow_mut();
+                view.selection.clear();
+                view.gap = None;
+            }
+        }
+        self.update_actions();
+        self.inner.area.queue_draw();
+    }
+
+    // ----- Playback -----
+
     fn toggle_play(&self) {
         let inner = &self.inner;
-        if inner.project.is_empty() {
+        if inner.model.borrow().is_empty() {
             return;
         }
         if inner.playing.get() {
@@ -364,10 +814,9 @@ impl VidCutWindow {
             self.set_playing(false);
         } else {
             // At the end? Start again from the beginning.
-            let pos = inner.pipeline.query_position::<gst::ClockTime>();
-            let dur = inner.project.duration();
-            if pos.is_some_and(|p| p + gst::ClockTime::from_mseconds(100) >= dur) {
-                self.seek(gst::ClockTime::ZERO);
+            let dur = inner.model.borrow().duration();
+            if inner.view.borrow().playhead + 100_000_000 >= dur {
+                self.seek(0);
             }
             if inner.pipeline.set_state(gst::State::Playing).is_ok() {
                 self.set_playing(true);
@@ -379,34 +828,65 @@ impl VidCutWindow {
         let inner = &self.inner;
         inner.playing.set(playing);
         let (icon, tip) = if playing {
-            ("media-playback-pause-symbolic", "Pause")
+            ("media-playback-pause-symbolic", "Pause (Space)")
         } else {
-            ("media-playback-start-symbolic", "Play")
+            ("media-playback-start-symbolic", "Play (Space)")
         };
         inner.play_button.set_icon_name(icon);
         inner.play_button.set_tooltip_text(Some(tip));
     }
 
-    fn seek(&self, to: gst::ClockTime) {
-        let _ = self
-            .inner
-            .pipeline
-            .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, to);
+    fn seek(&self, to: Ns) {
+        let inner = &self.inner;
+        let to = to.min(inner.model.borrow().duration());
+        inner.view.borrow_mut().playhead = to;
+        if inner.started.get() {
+            let _ = inner.pipeline.seek_simple(
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::ClockTime::from_nseconds(to),
+            );
+        }
+        self.show_time();
+        self.keep_playhead_visible();
+        inner.area.queue_draw();
+    }
+
+    fn seek_end(&self) {
+        let d = self.inner.model.borrow().duration();
+        self.seek(d);
+    }
+
+    fn step(&self, seconds: f64) {
+        let t = self.inner.view.borrow().playhead as f64 + seconds * SECOND as f64;
+        self.seek(t.max(0.0) as Ns);
     }
 
     fn update_position(&self) {
         let inner = &self.inner;
-        let dur = inner.project.duration();
-        let pos = inner
-            .pipeline
-            .query_position::<gst::ClockTime>()
-            .unwrap_or(gst::ClockTime::ZERO)
-            .min(dur);
-        let dur_s = dur.nseconds() as f64 / 1e9;
-        if dur_s > 0.0 {
-            inner.scale.set_range(0.0, dur_s);
+        if !inner.started.get() || !inner.playing.get() || inner.scrub_from.get().is_some() {
+            return;
         }
-        inner.scale.set_value(pos.nseconds() as f64 / 1e9);
+        let Some(pos) = inner.pipeline.query_position::<gst::ClockTime>() else {
+            return;
+        };
+        let pos = pos.nseconds().min(inner.model.borrow().duration());
+        let changed = {
+            let mut view = inner.view.borrow_mut();
+            let changed = view.playhead != pos;
+            view.playhead = pos;
+            changed
+        };
+        if changed {
+            self.show_time();
+            self.keep_playhead_visible();
+            inner.area.queue_draw();
+        }
+    }
+
+    fn show_time(&self) {
+        let inner = &self.inner;
+        let pos = inner.view.borrow().playhead;
+        let dur = inner.model.borrow().duration();
         inner
             .time_label
             .set_label(&format!("{} / {}", format_time(pos), format_time(dur)));
@@ -418,6 +898,7 @@ impl VidCutWindow {
             MessageView::Eos(_) => {
                 let _ = self.inner.pipeline.set_state(gst::State::Paused);
                 self.set_playing(false);
+                self.seek_end();
             }
             MessageView::Error(err) => {
                 let _ = self.inner.pipeline.set_state(gst::State::Paused);
@@ -432,6 +913,77 @@ impl VidCutWindow {
         }
     }
 
+    // ----- Zoom and scrolling -----
+
+    fn resize_timeline(&self) {
+        let inner = &self.inner;
+        let width = {
+            let view = inner.view.borrow();
+            let dur = inner.model.borrow().duration();
+            view.content_width(dur)
+        };
+        inner.area.set_content_width(width);
+    }
+
+    fn zoom(&self, factor: f64) {
+        {
+            let mut view = self.inner.view.borrow_mut();
+            view.pps = (view.pps * factor).clamp(tv::MIN_PPS, tv::MAX_PPS);
+        }
+        self.resize_timeline();
+        self.center_on_playhead();
+    }
+
+    fn zoom_fit(&self) {
+        {
+            let inner = &self.inner;
+            let page = inner.scroller.hadjustment().page_size();
+            let mut view = inner.view.borrow_mut();
+            if page > 1.0 {
+                view.visible_w = page;
+            } else {
+                // Not laid out yet: use the window width.
+                view.visible_w = inner.window.default_width() as f64;
+            }
+            let dur = inner.model.borrow().duration();
+            view.zoom_to_fit(dur);
+        }
+        self.resize_timeline();
+        self.inner.scroller.hadjustment().set_value(0.0);
+        self.inner.area.queue_draw();
+    }
+
+    fn center_on_playhead(&self) {
+        let inner = &self.inner;
+        let (x, w) = {
+            let view = inner.view.borrow();
+            (view.x_of(view.playhead), view.visible_w)
+        };
+        // The new width may not be applied yet; idle lets layout run first.
+        let hadj = inner.scroller.hadjustment();
+        glib::idle_add_local_once(move || hadj.set_value((x - w / 2.0).max(0.0)));
+        inner.area.queue_draw();
+    }
+
+    fn keep_playhead_visible(&self) {
+        let inner = &self.inner;
+        let x = {
+            let view = inner.view.borrow();
+            view.x_of(view.playhead)
+        };
+        let hadj = inner.scroller.hadjustment();
+        let (left, width) = (hadj.value(), hadj.page_size());
+        if width > 1.0 && (x < left + tv::LABEL_W || x > left + width - 30.0) {
+            hadj.set_value((x - tv::LABEL_W - 40.0).max(0.0));
+        }
+    }
+
+    // ----- Messages -----
+
+    fn set_status(&self, text: &str) {
+        self.inner.status.set_label(text);
+    }
+
     fn show_error(&self, title: &str, detail: &str) {
         eprintln!("vidcut: {title}: {detail}");
         gtk::AlertDialog::builder()
@@ -441,6 +993,31 @@ impl VidCutWindow {
             .build()
             .show(Some(&self.inner.window));
     }
+}
+
+fn text_button(label: &str, action: &str, tip: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .label(label)
+        .action_name(action)
+        .tooltip_text(tip)
+        .focusable(false)
+        .build()
+}
+
+fn icon_button(icon: &str, action: &str, tip: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .icon_name(icon)
+        .action_name(action)
+        .tooltip_text(tip)
+        .focusable(false)
+        .build()
+}
+
+fn separator() -> gtk::Separator {
+    let s = gtk::Separator::new(gtk::Orientation::Vertical);
+    s.set_margin_start(4);
+    s.set_margin_end(4);
+    s
 }
 
 fn load_css() {

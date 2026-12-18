@@ -2,17 +2,35 @@
 
 A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
-## What works now (v0.1 step 1)
+## What it does
 
 - Import MP4 video and MP3 audio (Import button, Ctrl+I, drag and drop, or `vidcut file.mp4 song.mp3`)
-- Video files line up one after another on the video track; MP3 files on the audio track
-- Preview window with play/pause (button or Space) and a seek bar
+- Three tracks: **Video**, **Audio** (the video's sound) and **MP3**
+- Preview with play/pause; click or drag on the ruler to move the red line
+- Waveforms on the sound tracks
+
+## Editing
+
+| Do this | Button | Key |
+|---|---|---|
+| Select a clip (add more with Ctrl+click) | click it | |
+| Cut the selected clips at the red line (or every clip, if none is selected) | Cut | S |
+| Separate a video's sound so either can be deleted | Ungroup | U |
+| Delete the selected clips (leaves empty space) | Delete | Delete |
+| Delete and close the space up | Delete + close | Shift+Delete |
+| Close one empty space: click it, then | Delete | Delete |
+| Mark a range at the red line | Mark in / Mark out | I / O |
+| Cut the marked range out of every track and close it up | Delete range | X |
+| Remove empty space where all tracks are empty | Close gaps | G |
+| Undo / redo | arrows at top right | Ctrl+Z / Ctrl+Shift+Z |
+| Play / pause | ▶ | Space |
+| Move the red line 1 s / 1 frame | | Left, Right / Shift+Left, Shift+Right |
+| Start / end | | Home / End |
+| Zoom out / fit / in (Ctrl+wheel also zooms) | − ▢ + | - / 0 / + |
+| Clear selection and marks | | Esc |
 
 ## Coming next
 
-- Ungroup video and audio, delete either one
-- Split at the playhead, select and delete pieces, close the gaps
-- Undo/redo, waveforms
 - Export to MP4, save and reopen projects
 - A .deb package for Sparky Linux
 

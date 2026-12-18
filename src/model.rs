@@ -1,0 +1,721 @@
+//! The edit itself, as plain data: which pieces of which files sit where.
+//!
+//! Everything here is pure Rust with no GStreamer, so every editing rule is
+//! easy to test. `engine.rs` turns this into a GStreamer timeline for
+//! playback, and the window draws it.
+//!
+//! There are three lanes:
+//! - Video: MP4 clips. A clip that still has its sound attached is *linked*
+//!   and also shows (and plays) its sound in the Audio lane.
+//! - Audio: sound that was separated from a video with Ungroup.
+//! - Music: MP3 files.
+
+use std::path::PathBuf;
+
+/// Time in nanoseconds.
+pub type Ns = u64;
+pub const SECOND: Ns = 1_000_000_000;
+/// Pieces shorter than this (about one frame) are dropped rather than kept.
+pub const MIN_LEN: Ns = 40_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lane {
+    Video,
+    Audio,
+    Music,
+}
+
+impl Lane {
+    pub const ALL: [Lane; 3] = [Lane::Video, Lane::Audio, Lane::Music];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Lane::Video => "Video",
+            Lane::Audio => "Audio",
+            Lane::Music => "MP3",
+        }
+    }
+}
+
+/// An imported file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    pub path: PathBuf,
+    pub uri: String,
+    pub duration: Ns,
+    pub has_video: bool,
+    pub has_audio: bool,
+}
+
+impl Source {
+    pub fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
+/// A piece of a source file placed on the timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clip {
+    pub id: u64,
+    /// Index into `Model::sources`.
+    pub source: usize,
+    pub lane: Lane,
+    /// Video clip whose sound is still attached (shows in the Audio lane too).
+    pub linked: bool,
+    /// Where the piece starts on the timeline.
+    pub start: Ns,
+    /// Where the piece starts inside the source file.
+    pub inpoint: Ns,
+    pub duration: Ns,
+}
+
+impl Clip {
+    pub fn end(&self) -> Ns {
+        self.start + self.duration
+    }
+
+    /// Whether this clip shows in `lane`.
+    pub fn in_lane(&self, lane: Lane) -> bool {
+        self.lane == lane || (self.linked && lane == Lane::Audio)
+    }
+
+    fn contains_strictly(&self, t: Ns) -> bool {
+        t >= self.start + MIN_LEN && t + MIN_LEN <= self.end()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct State {
+    clips: Vec<Clip>,
+    next_id: u64,
+}
+
+impl State {
+    fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn lane_end(&self, lane: Lane) -> Ns {
+        self.clips
+            .iter()
+            .filter(|c| c.in_lane(lane))
+            .map(Clip::end)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// True when no two clips overlap in any lane.
+    fn is_valid(&self) -> bool {
+        Lane::ALL.iter().all(|&lane| {
+            let mut spans: Vec<(Ns, Ns)> = self
+                .clips
+                .iter()
+                .filter(|c| c.in_lane(lane))
+                .map(|c| (c.start, c.end()))
+                .collect();
+            spans.sort();
+            spans.windows(2).all(|w| w[0].1 <= w[1].0)
+        })
+    }
+
+    fn sort(&mut self) {
+        self.clips.sort_by_key(|c| (c.start, c.id));
+    }
+}
+
+#[derive(Default)]
+pub struct Model {
+    pub sources: Vec<Source>,
+    state: State,
+    undo: Vec<State>,
+    redo: Vec<State>,
+}
+
+pub type EditResult<T> = Result<T, String>;
+
+impl Model {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clips(&self) -> &[Clip] {
+        &self.state.clips
+    }
+
+    pub fn clip(&self, id: u64) -> Option<&Clip> {
+        self.state.clips.iter().find(|c| c.id == id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.state.clips.is_empty()
+    }
+
+    /// Length of the whole edit.
+    pub fn duration(&self) -> Ns {
+        self.state.clips.iter().map(Clip::end).max().unwrap_or(0)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        match self.undo.pop() {
+            Some(prev) => {
+                self.redo.push(std::mem::replace(&mut self.state, prev));
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        match self.redo.pop() {
+            Some(next) => {
+                self.undo.push(std::mem::replace(&mut self.state, next));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Runs one edit. If it fails, or would make clips overlap, nothing changes.
+    fn edit<T>(&mut self, f: impl FnOnce(&mut State) -> EditResult<T>) -> EditResult<T> {
+        let mut next = self.state.clone();
+        let out = f(&mut next)?;
+        if !next.is_valid() {
+            return Err("That would make clips overlap.".into());
+        }
+        next.sort();
+        self.undo.push(std::mem::replace(&mut self.state, next));
+        self.redo.clear();
+        Ok(out)
+    }
+
+    /// Remembers a file and returns its index. The same file is stored once.
+    pub fn add_source(&mut self, source: Source) -> usize {
+        if let Some(i) = self.sources.iter().position(|s| s.uri == source.uri) {
+            return i;
+        }
+        self.sources.push(source);
+        self.sources.len() - 1
+    }
+
+    /// Puts a whole source at the end of its lane.
+    pub fn append(&mut self, source: usize) -> EditResult<u64> {
+        let src = self.sources.get(source).ok_or("Unknown file.")?.clone();
+        self.edit(|s| {
+            let (lane, linked) = if src.has_video {
+                (Lane::Video, src.has_audio)
+            } else if src.has_audio {
+                (Lane::Music, false)
+            } else {
+                return Err(format!("{} has no video or audio.", src.file_name()));
+            };
+            let mut start = s.lane_end(lane);
+            if linked {
+                start = start.max(s.lane_end(Lane::Audio));
+            }
+            let id = s.new_id();
+            s.clips.push(Clip {
+                id,
+                source,
+                lane,
+                linked,
+                start,
+                inpoint: 0,
+                duration: src.duration,
+            });
+            Ok(id)
+        })
+    }
+
+    /// Cuts clips in two at `at`. Cuts the clips in `ids` that are under `at`,
+    /// or every clip under `at` if `ids` is empty. Returns the new right-hand pieces.
+    pub fn split(&mut self, ids: &[u64], at: Ns) -> EditResult<Vec<u64>> {
+        self.edit(|s| {
+            let targets: Vec<usize> = (0..s.clips.len())
+                .filter(|&i| ids.is_empty() || ids.contains(&s.clips[i].id))
+                .filter(|&i| s.clips[i].contains_strictly(at))
+                .collect();
+            if targets.is_empty() {
+                return Err("Nothing to cut under the playhead.".into());
+            }
+            let mut new_ids = Vec::new();
+            for i in targets {
+                let id = s.new_id();
+                let left = &mut s.clips[i];
+                let cut = at - left.start;
+                let right = Clip {
+                    id,
+                    start: at,
+                    inpoint: left.inpoint + cut,
+                    duration: left.duration - cut,
+                    ..left.clone()
+                };
+                left.duration = cut;
+                s.clips.push(right);
+                new_ids.push(id);
+            }
+            Ok(new_ids)
+        })
+    }
+
+    /// Separates the sound from linked video clips. Returns the new sound clips.
+    pub fn ungroup(&mut self, ids: &[u64]) -> EditResult<Vec<u64>> {
+        self.edit(|s| {
+            let mut new_ids = Vec::new();
+            for i in 0..s.clips.len() {
+                if !(ids.contains(&s.clips[i].id) && s.clips[i].linked) {
+                    continue;
+                }
+                s.clips[i].linked = false;
+                let id = s.new_id();
+                let audio = Clip {
+                    id,
+                    lane: Lane::Audio,
+                    linked: false,
+                    ..s.clips[i].clone()
+                };
+                s.clips.push(audio);
+                new_ids.push(id);
+            }
+            if new_ids.is_empty() {
+                return Err("Select a video clip that still has its sound attached.".into());
+            }
+            Ok(new_ids)
+        })
+    }
+
+    /// Removes clips, leaving empty space where they were.
+    pub fn delete(&mut self, ids: &[u64]) -> EditResult<()> {
+        self.edit(|s| {
+            let before = s.clips.len();
+            s.clips.retain(|c| !ids.contains(&c.id));
+            if s.clips.len() == before {
+                return Err("Select a clip to delete first.".into());
+            }
+            Ok(())
+        })
+    }
+
+    /// Removes clips and closes the space each one leaves in its lane.
+    pub fn ripple_delete(&mut self, ids: &[u64]) -> EditResult<()> {
+        self.edit(|s| {
+            let mut gone: Vec<Clip> = s
+                .clips
+                .iter()
+                .filter(|c| ids.contains(&c.id))
+                .cloned()
+                .collect();
+            if gone.is_empty() {
+                return Err("Select a clip to delete first.".into());
+            }
+            s.clips.retain(|c| !ids.contains(&c.id));
+            // Close from the right so earlier positions stay correct.
+            gone.sort_by_key(|c| std::cmp::Reverse(c.start));
+            for c in gone {
+                if let Some(gap) = gap_in(s, c.lane, c.start) {
+                    shift_after(s, c.lane, gap)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// The empty stretch in `lane` around time `t`, if `t` is in empty space
+    /// with a clip somewhere after it.
+    pub fn gap_at(&self, lane: Lane, t: Ns) -> Option<(Ns, Ns)> {
+        gap_in(&self.state, lane, t)
+    }
+
+    /// Closes one empty stretch in one lane: clips after it in that lane move left.
+    pub fn close_gap(&mut self, lane: Lane, t: Ns) -> EditResult<()> {
+        self.edit(|s| {
+            let gap = gap_in(s, lane, t).ok_or("There is no empty space there.")?;
+            shift_after(s, lane, gap)
+        })
+    }
+
+    /// Closes every stretch where all lanes are empty, so nothing goes out of sync.
+    pub fn close_all_gaps(&mut self) -> EditResult<()> {
+        self.edit(|s| {
+            let gaps = common_gaps(s);
+            if gaps.is_empty() {
+                return Err("There is no empty space to remove.".into());
+            }
+            for c in &mut s.clips {
+                let shift: Ns = gaps
+                    .iter()
+                    .filter(|g| g.1 <= c.start)
+                    .map(|g| g.1 - g.0)
+                    .sum();
+                c.start -= shift;
+            }
+            Ok(())
+        })
+    }
+
+    /// Cuts out `a..b` from every lane and pulls everything after it left.
+    pub fn delete_range(&mut self, a: Ns, b: Ns) -> EditResult<()> {
+        let (a, b) = (a.min(b), a.max(b));
+        if b - a < MIN_LEN {
+            return Err("Mark a start (I) and an end (O) first.".into());
+        }
+        self.edit(|s| {
+            let len = b - a;
+            let mut out = Vec::new();
+            let old = std::mem::take(&mut s.clips);
+            for c in old {
+                if c.end() <= a {
+                    out.push(c);
+                } else if c.start >= b {
+                    out.push(Clip {
+                        start: c.start - len,
+                        ..c
+                    });
+                } else {
+                    // The clip overlaps the range: keep what is left on each side.
+                    if c.start + MIN_LEN <= a {
+                        out.push(Clip {
+                            duration: a - c.start,
+                            ..c.clone()
+                        });
+                    }
+                    if b + MIN_LEN <= c.end() {
+                        let id = if c.start < a { s.new_id() } else { c.id };
+                        out.push(Clip {
+                            id,
+                            start: a,
+                            inpoint: c.inpoint + (b - c.start),
+                            duration: c.end() - b,
+                            ..c
+                        });
+                    }
+                }
+            }
+            s.clips = out;
+            Ok(())
+        })
+    }
+}
+
+/// See `Model::gap_at`.
+fn gap_in(s: &State, lane: Lane, t: Ns) -> Option<(Ns, Ns)> {
+    let in_lane = || s.clips.iter().filter(move |c| c.in_lane(lane));
+    if in_lane().any(|c| c.start <= t && t < c.end()) {
+        return None;
+    }
+    let end = in_lane().map(|c| c.start).filter(|&st| st > t).min()?;
+    let start = in_lane()
+        .map(Clip::end)
+        .filter(|&e| e <= t)
+        .max()
+        .unwrap_or(0);
+    Some((start, end))
+}
+
+/// Moves every clip in `lane` that starts at or after the gap's end left by the gap's length.
+fn shift_after(s: &mut State, lane: Lane, (start, end): (Ns, Ns)) -> EditResult<()> {
+    let len = end - start;
+    for c in s
+        .clips
+        .iter_mut()
+        .filter(|c| c.in_lane(lane) && c.start >= end)
+    {
+        c.start -= len;
+    }
+    if s.is_valid() {
+        Ok(())
+    } else {
+        Err("Can't close that space: linked video would overlap. Ungroup it first.".into())
+    }
+}
+
+/// Stretches from 0 to the end where every lane is empty.
+fn common_gaps(s: &State) -> Vec<(Ns, Ns)> {
+    let mut spans: Vec<(Ns, Ns)> = s.clips.iter().map(|c| (c.start, c.end())).collect();
+    spans.sort();
+    let mut gaps = Vec::new();
+    let mut covered = 0;
+    for (st, en) in spans {
+        if st > covered {
+            gaps.push((covered, st));
+        }
+        covered = covered.max(en);
+    }
+    gaps
+}
+
+/// Formats a time as M:SS.t, or H:MM:SS.t past an hour.
+pub fn format_time(t: Ns) -> String {
+    let tenths = t / 100_000_000;
+    let secs = tenths / 10;
+    let (h, m, s, d) = (secs / 3600, (secs / 60) % 60, secs % 60, tenths % 10);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}.{d}")
+    } else {
+        format!("{m}:{s:02}.{d}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: Ns = SECOND;
+
+    fn source(name: &str, secs: u64, video: bool, audio: bool) -> Source {
+        Source {
+            path: PathBuf::from(format!("/tmp/{name}")),
+            uri: format!("file:///tmp/{name}"),
+            duration: secs * S,
+            has_video: video,
+            has_audio: audio,
+        }
+    }
+
+    /// Model with one 10 s MP4 (video + sound) at 0.
+    fn one_video() -> (Model, u64) {
+        let mut m = Model::new();
+        let src = m.add_source(source("a.mp4", 10, true, true));
+        let id = m.append(src).unwrap();
+        (m, id)
+    }
+
+    fn spans(m: &Model, lane: Lane) -> Vec<(Ns, Ns)> {
+        m.clips()
+            .iter()
+            .filter(|c| c.in_lane(lane))
+            .map(|c| (c.start / S, c.end() / S))
+            .collect()
+    }
+
+    #[test]
+    fn formats_times() {
+        assert_eq!(format_time(0), "0:00.0");
+        assert_eq!(format_time(65_430_000_000), "1:05.4");
+        assert_eq!(format_time((3600 + 123) * S), "1:02:03.0");
+    }
+
+    #[test]
+    fn append_places_files_in_lanes() {
+        let mut m = Model::new();
+        let v = m.add_source(source("a.mp4", 10, true, true));
+        let mp3 = m.add_source(source("b.mp3", 4, false, true));
+        assert_eq!(m.add_source(source("a.mp4", 10, true, true)), v);
+        m.append(v).unwrap();
+        m.append(v).unwrap();
+        m.append(mp3).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 10), (10, 20)]);
+        assert_eq!(spans(&m, Lane::Audio), vec![(0, 10), (10, 20)]);
+        assert_eq!(spans(&m, Lane::Music), vec![(0, 4)]);
+        assert_eq!(m.duration(), 20 * S);
+    }
+
+    #[test]
+    fn video_without_sound_is_not_linked() {
+        let mut m = Model::new();
+        let v = m.add_source(source("silent.mp4", 5, true, false));
+        let id = m.append(v).unwrap();
+        assert!(!m.clip(id).unwrap().linked);
+        assert!(spans(&m, Lane::Audio).is_empty());
+    }
+
+    #[test]
+    fn split_cuts_at_playhead() {
+        let (mut m, id) = one_video();
+        let new = m.split(&[], 4 * S).unwrap();
+        assert_eq!(new.len(), 1);
+        let left = m.clip(id).unwrap();
+        let right = m.clip(new[0]).unwrap();
+        assert_eq!((left.start, left.duration), (0, 4 * S));
+        assert_eq!(
+            (right.start, right.inpoint, right.duration),
+            (4 * S, 4 * S, 6 * S)
+        );
+        assert!(right.linked);
+    }
+
+    #[test]
+    fn split_only_selected_clip() {
+        let (mut m, id) = one_video();
+        let audio = m.ungroup(&[id]).unwrap()[0];
+        m.split(&[audio], 3 * S).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 10)]);
+        assert_eq!(spans(&m, Lane::Audio), vec![(0, 3), (3, 10)]);
+    }
+
+    #[test]
+    fn split_at_edge_or_empty_space_fails() {
+        let (mut m, _) = one_video();
+        assert!(m.split(&[], 0).is_err());
+        assert!(m.split(&[], 10 * S).is_err());
+        assert!(m.split(&[], 12 * S).is_err());
+        assert!(!m.can_redo());
+        assert_eq!(m.clips().len(), 1);
+    }
+
+    #[test]
+    fn ungroup_then_delete_either_part() {
+        let (mut m, id) = one_video();
+        let audio = m.ungroup(&[id]).unwrap()[0];
+        assert_eq!(m.clip(audio).unwrap().lane, Lane::Audio);
+        assert!(!m.clip(id).unwrap().linked);
+        assert!(m.ungroup(&[id]).is_err(), "already ungrouped");
+
+        m.delete(&[audio]).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 10)]);
+        assert!(spans(&m, Lane::Audio).is_empty());
+
+        m.undo();
+        m.delete(&[id]).unwrap();
+        assert!(spans(&m, Lane::Video).is_empty());
+        assert_eq!(spans(&m, Lane::Audio), vec![(0, 10)]);
+    }
+
+    #[test]
+    fn delete_section_and_close_gap() {
+        let (mut m, _) = one_video();
+        m.split(&[], 3 * S).unwrap();
+        let mid = m.split(&[], 5 * S).unwrap()[0];
+        // The middle piece is the one from 3 s to 5 s.
+        let middle = m.clips().iter().find(|c| c.start == 3 * S).unwrap().id;
+        assert_ne!(middle, mid);
+        m.delete(&[middle]).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 3), (5, 10)]);
+        assert_eq!(m.gap_at(Lane::Video, 4 * S), Some((3 * S, 5 * S)));
+        assert_eq!(m.gap_at(Lane::Video, 6 * S), None);
+        m.close_gap(Lane::Video, 4 * S).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 3), (3, 8)]);
+        assert_eq!(spans(&m, Lane::Audio), vec![(0, 3), (3, 8)]);
+        assert_eq!(m.duration(), 8 * S);
+    }
+
+    #[test]
+    fn ripple_delete_closes_space() {
+        let (mut m, id) = one_video();
+        let right = m.split(&[], 4 * S).unwrap()[0];
+        m.ripple_delete(&[id]).unwrap();
+        let c = m.clip(right).unwrap();
+        assert_eq!((c.start, c.inpoint, c.duration), (0, 4 * S, 6 * S));
+    }
+
+    #[test]
+    fn closing_audio_gap_moves_only_detached_sound() {
+        // Video A (linked) 0-10, video B ungrouped 10-20; delete B's sound 10-15 piece.
+        let mut m = Model::new();
+        let v = m.add_source(source("a.mp4", 10, true, true));
+        m.append(v).unwrap();
+        let b = m.append(v).unwrap();
+        let b_audio = m.ungroup(&[b]).unwrap()[0];
+        let tail = m.split(&[b_audio], 15 * S).unwrap()[0];
+        m.delete(&[b_audio]).unwrap();
+        assert_eq!(spans(&m, Lane::Audio), vec![(0, 10), (15, 20)]);
+        // Closing moves only the detached sound; it may move left into the gap.
+        m.close_gap(Lane::Audio, 12 * S).unwrap();
+        assert_eq!(m.clip(tail).unwrap().start, 10 * S);
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 10), (10, 20)]);
+    }
+
+    #[test]
+    fn closing_gap_refuses_to_overlap_linked_sound() {
+        let mut m = Model::new();
+        let v = m.add_source(source("a.mp4", 10, true, true));
+        m.append(v).unwrap();
+        let b = m.append(v).unwrap();
+        m.append(v).unwrap();
+        m.ungroup(&[b]).unwrap();
+        m.delete(&[b]).unwrap(); // B's picture gone, its sound stays at 10-20
+        let before = m.clips().to_vec();
+        assert!(m.close_gap(Lane::Video, 12 * S).is_err());
+        assert_eq!(m.clips(), &before[..]);
+    }
+
+    #[test]
+    fn close_all_gaps_keeps_lanes_in_sync() {
+        let mut m = Model::new();
+        let v = m.add_source(source("a.mp4", 10, true, true));
+        let mp3 = m.add_source(source("b.mp3", 3, false, true));
+        m.append(v).unwrap();
+        m.append(mp3).unwrap();
+        m.split(&[], 2 * S).unwrap(); // cuts video and music at 2 s
+        let pieces: Vec<u64> = m
+            .clips()
+            .iter()
+            .filter(|c| c.start == 2 * S && c.lane == Lane::Video)
+            .map(|c| c.id)
+            .collect();
+        m.split(&pieces, 6 * S).unwrap();
+        let middle: Vec<u64> = m
+            .clips()
+            .iter()
+            .filter(|c| c.start == 2 * S)
+            .map(|c| c.id)
+            .collect();
+        m.delete(&middle).unwrap();
+        // Video 0-2, 6-10; MP3 0-2. Empty everywhere from 2 to 6.
+        m.close_all_gaps().unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 2), (2, 6)]);
+        assert_eq!(spans(&m, Lane::Music), vec![(0, 2)]);
+        assert!(m.close_all_gaps().is_err());
+    }
+
+    #[test]
+    fn delete_range_cuts_every_lane() {
+        let mut m = Model::new();
+        let v = m.add_source(source("a.mp4", 10, true, true));
+        let mp3 = m.add_source(source("b.mp3", 8, false, true));
+        let vid = m.append(v).unwrap();
+        m.append(mp3).unwrap();
+        m.delete_range(7 * S, 3 * S).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 3), (3, 6)]);
+        assert_eq!(spans(&m, Lane::Music), vec![(0, 3), (3, 4)]);
+        let right = m
+            .clips()
+            .iter()
+            .find(|c| c.lane == Lane::Video && c.start == 3 * S)
+            .unwrap();
+        assert_eq!(right.inpoint, 7 * S);
+        assert_ne!(right.id, vid);
+        assert!(m.delete_range(S, S).is_err());
+    }
+
+    #[test]
+    fn delete_range_removes_whole_clips_inside() {
+        let mut m = Model::new();
+        let v = m.add_source(source("a.mp4", 2, true, true));
+        m.append(v).unwrap();
+        m.append(v).unwrap();
+        m.append(v).unwrap();
+        m.delete_range(2 * S, 4 * S).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 2), (2, 4)]);
+    }
+
+    #[test]
+    fn undo_and_redo() {
+        let (mut m, _) = one_video();
+        let before = m.clips().to_vec();
+        m.split(&[], 5 * S).unwrap();
+        let after = m.clips().to_vec();
+        assert!(m.undo());
+        assert_eq!(m.clips(), &before[..]);
+        assert!(m.redo());
+        assert_eq!(m.clips(), &after[..]);
+        assert!(!m.redo());
+        // A new edit clears redo.
+        m.undo();
+        m.delete_range(0, S).unwrap();
+        assert!(!m.can_redo());
+        assert!(m.undo() && m.undo() && !m.undo());
+        assert!(m.is_empty());
+    }
+}

@@ -1,0 +1,339 @@
+//! GStreamer side: reads media files and turns the `Model` into a GES timeline
+//! that the preview pipeline plays.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use ges::prelude::*;
+
+use crate::model::{Lane, Model, Ns, Source};
+
+pub struct Engine {
+    timeline: ges::Timeline,
+    layers: HashMap<Lane, ges::Layer>,
+    assets: HashMap<String, ges::UriClipAsset>,
+}
+
+impl Engine {
+    /// `gst::init()` and `ges::init()` must have run.
+    pub fn new() -> Self {
+        let timeline = ges::Timeline::new_audio_video();
+        let layers = Lane::ALL
+            .iter()
+            .map(|&lane| (lane, timeline.append_layer()))
+            .collect();
+        Engine {
+            timeline,
+            layers,
+            assets: HashMap::new(),
+        }
+    }
+
+    pub fn timeline(&self) -> &ges::Timeline {
+        &self.timeline
+    }
+
+    /// Reads a media file's length and which streams it has.
+    pub fn probe(&mut self, path: &Path) -> Result<Source, String> {
+        let path = path
+            .canonicalize()
+            .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+        let uri = gst::glib::filename_to_uri(&path, None)
+            .map_err(|e| format!("Cannot open {}: {e}", path.display()))?
+            .to_string();
+        let asset = ges::UriClipAsset::request_sync(&uri)
+            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+        if asset.is_image() {
+            return Err(format!("{} is a still image, not a video.", path.display()));
+        }
+        let formats = asset.supported_formats();
+        let source = Source {
+            has_video: formats.contains(ges::TrackType::VIDEO),
+            has_audio: formats.contains(ges::TrackType::AUDIO),
+            duration: asset
+                .duration()
+                .map(|d| d.nseconds())
+                .filter(|&d| d > 0)
+                .ok_or_else(|| format!("{} has no length.", path.display()))?,
+            path,
+            uri: uri.clone(),
+        };
+        if !source.has_video && !source.has_audio {
+            return Err(format!("{} has no video or audio.", source.path.display()));
+        }
+        self.assets.insert(uri, asset);
+        Ok(source)
+    }
+
+    /// Rebuilds the GES timeline so it matches `model`.
+    pub fn sync(&mut self, model: &Model) -> Result<(), String> {
+        for layer in self.layers.values() {
+            for clip in layer.clips() {
+                let _ = layer.remove_clip(&clip);
+            }
+        }
+        for clip in model.clips() {
+            let source = &model.sources[clip.source];
+            let asset = match self.assets.get(&source.uri) {
+                Some(a) => a.clone(),
+                None => {
+                    let a = ges::UriClipAsset::request_sync(&source.uri)
+                        .map_err(|e| format!("Cannot read {}: {e}", source.path.display()))?;
+                    self.assets.insert(source.uri.clone(), a.clone());
+                    a
+                }
+            };
+            let tracks = match (clip.lane, clip.linked) {
+                (Lane::Video, true) => ges::TrackType::VIDEO | ges::TrackType::AUDIO,
+                (Lane::Video, false) => ges::TrackType::VIDEO,
+                (Lane::Audio | Lane::Music, _) => ges::TrackType::AUDIO,
+            };
+            self.layers[&clip.lane]
+                .add_asset_full(
+                    &asset,
+                    Some(gst::ClockTime::from_nseconds(clip.start)),
+                    Some(gst::ClockTime::from_nseconds(clip.inpoint)),
+                    Some(gst::ClockTime::from_nseconds(clip.duration)),
+                    tracks,
+                )
+                .map_err(|e| format!("Cannot place {}: {e}", source.file_name()))?;
+        }
+        self.timeline.commit();
+        Ok(())
+    }
+}
+
+/// Loudness of a file's sound, as peaks from 0 to 1, `PEAKS_PER_SECOND` per second.
+/// Slow for long files: run it off the main thread.
+pub const PEAKS_PER_SECOND: u32 = 50;
+
+pub fn waveform(uri: &str) -> Result<Vec<f32>, String> {
+    const RATE: u32 = 8000;
+    let per_peak = (RATE / PEAKS_PER_SECOND) as usize;
+
+    let pipeline = gst::Pipeline::new();
+    // Only sound is decoded; any picture stream stays compressed and is thrown away.
+    let decode = gst::ElementFactory::make("uridecodebin")
+        .property("uri", uri)
+        .property("caps", gst::Caps::builder("audio/x-raw").build())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let bin = gst::parse::bin_from_description(
+        &format!(
+            "audioconvert ! audioresample ! audio/x-raw,format=F32LE,channels=1,rate={RATE} ! appsink name=sink sync=false"
+        ),
+        true,
+    )
+    .map_err(|e| e.to_string())?;
+    let sink = bin
+        .by_name("sink")
+        .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+        .ok_or("no appsink")?;
+    pipeline
+        .add_many([&decode, bin.upcast_ref()])
+        .map_err(|e| e.to_string())?;
+
+    let audio_in = bin.static_pad("sink").ok_or("no sink pad")?;
+    let pipeline_weak = pipeline.downgrade();
+    decode.connect_pad_added(move |_, pad| {
+        let is_audio = pad
+            .current_caps()
+            .and_then(|c| c.structure(0).map(|s| s.name().starts_with("audio/x-raw")))
+            .unwrap_or(false);
+        if is_audio && !audio_in.is_linked() {
+            let _ = pad.link(&audio_in);
+        } else if let Some(pipeline) = pipeline_weak.upgrade() {
+            // Not wanted: send it to a fakesink so it doesn't stall the rest.
+            if let Ok(fake) = gst::ElementFactory::make("fakesink")
+                .property("sync", false)
+                .build()
+            {
+                let _ = pipeline.add(&fake);
+                let _ = fake.sync_state_with_parent();
+                if let Some(p) = fake.static_pad("sink") {
+                    let _ = pad.link(&p);
+                }
+            }
+        }
+    });
+
+    let bus = pipeline.bus().ok_or("no bus")?;
+    pipeline
+        .set_state(gst::State::Playing)
+        .map_err(|e| e.to_string())?;
+
+    let mut peaks = Vec::new();
+    let (mut current, mut count) = (0f32, 0usize);
+    let result = loop {
+        if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(200)) {
+            let Some(buffer) = sample.buffer() else {
+                continue;
+            };
+            let Ok(map) = buffer.map_readable() else {
+                continue;
+            };
+            for chunk in map.as_slice().chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).abs();
+                current = current.max(v);
+                count += 1;
+                if count == per_peak {
+                    peaks.push(current.min(1.0));
+                    (current, count) = (0.0, 0);
+                }
+            }
+            continue;
+        }
+        if sink.is_eos() {
+            break Ok(());
+        }
+        // Nothing arrived: stop if the pipeline reported a problem.
+        if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos]) {
+            match msg.view() {
+                gst::MessageView::Error(err) => break Err(err.error().to_string()),
+                _ => break Ok(()),
+            }
+        }
+    };
+    let _ = pipeline.set_state(gst::State::Null);
+    result?;
+    if count > 0 {
+        peaks.push(current.min(1.0));
+    }
+    Ok(peaks)
+}
+
+/// How many peaks cover `ns` of sound.
+pub fn peak_index(ns: Ns) -> usize {
+    (ns as u128 * PEAKS_PER_SECOND as u128 / crate::model::SECOND as u128) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::SECOND;
+    use std::path::PathBuf;
+
+    fn init() {
+        gst::init().unwrap();
+        ges::init().unwrap();
+    }
+
+    fn media(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/media")
+            .join(name)
+    }
+
+    fn near(a: Ns, b: Ns) -> bool {
+        a.abs_diff(b) < 100_000_000
+    }
+
+    /// (layer index, start, duration, has video, has audio) for every GES clip.
+    fn ges_clips(e: &Engine) -> Vec<(usize, Ns, Ns, bool, bool)> {
+        let mut out = Vec::new();
+        for (i, lane) in Lane::ALL.iter().enumerate() {
+            for c in e.layers[lane].clips() {
+                let kinds: Vec<_> = c
+                    .children(false)
+                    .iter()
+                    .filter_map(|t| {
+                        t.downcast_ref::<ges::TrackElement>()
+                            .map(|t| t.track_type())
+                    })
+                    .collect();
+                out.push((
+                    i,
+                    c.start().nseconds(),
+                    c.duration().nseconds(),
+                    kinds.contains(&ges::TrackType::VIDEO),
+                    kinds.contains(&ges::TrackType::AUDIO),
+                ));
+            }
+        }
+        out.sort_by_key(|c| (c.0, c.1));
+        out
+    }
+
+    #[test]
+    fn probes_mp4_and_mp3() {
+        init();
+        let mut e = Engine::new();
+        let v = e.probe(&media("sample.mp4")).unwrap();
+        assert!(v.has_video && v.has_audio);
+        assert!(near(v.duration, 2 * SECOND));
+        let a = e.probe(&media("sample.mp3")).unwrap();
+        assert!(!a.has_video && a.has_audio);
+        assert!(near(a.duration, 3 * SECOND));
+    }
+
+    #[test]
+    fn rejects_non_media_and_missing_files() {
+        init();
+        let mut e = Engine::new();
+        assert!(e.probe(Path::new(file!())).is_err());
+        assert!(e.probe(&media("does-not-exist.mp4")).is_err());
+    }
+
+    #[test]
+    fn timeline_follows_the_model() {
+        init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("sample.mp4")).unwrap());
+        let a = m.add_source(e.probe(&media("sample.mp3")).unwrap());
+        let first = m.append(v).unwrap();
+        m.append(v).unwrap();
+        m.append(a).unwrap();
+        e.sync(&m).unwrap();
+        let clips = ges_clips(&e);
+        assert_eq!(clips.len(), 3);
+        assert!(
+            clips[0].3 && clips[0].4,
+            "linked clip has picture and sound"
+        );
+        assert!(near(e.timeline().duration().nseconds(), m.duration()));
+
+        m.ungroup(&[first]).unwrap();
+        m.split(&[], SECOND).unwrap();
+        e.sync(&m).unwrap();
+        let clips = ges_clips(&e);
+        // Video lane: first (video only) cut in two + second (linked);
+        // Audio lane: first's sound cut in two; MP3 lane: cut in two.
+        assert_eq!(clips.iter().filter(|c| c.0 == 0).count(), 3);
+        assert_eq!(clips.iter().filter(|c| c.0 == 1).count(), 2);
+        assert_eq!(clips.iter().filter(|c| c.0 == 2).count(), 2);
+        assert!(clips[0].3 && !clips[0].4, "ungrouped video has no sound");
+        assert!(clips.iter().filter(|c| c.0 == 1).all(|c| !c.3 && c.4));
+
+        m.delete_range(0, SECOND).unwrap();
+        e.sync(&m).unwrap();
+        assert!(near(e.timeline().duration().nseconds(), m.duration()));
+        assert!(near(m.duration(), 3 * SECOND));
+    }
+
+    #[test]
+    fn waveform_of_mp3_and_mp4() {
+        init();
+        let uri = |n| {
+            gst::glib::filename_to_uri(media(n), None)
+                .unwrap()
+                .to_string()
+        };
+        let p = waveform(&uri("sample.mp3")).unwrap();
+        assert!(
+            (140..=160).contains(&p.len()),
+            "3 s at 50/s, got {}",
+            p.len()
+        );
+        assert!(
+            p.iter().skip(10).take(100).all(|&v| v > 0.08 && v < 0.2),
+            "a steady tone at 1/8 volume"
+        );
+        let p = waveform(&uri("sample.mp4")).unwrap();
+        assert!(
+            (90..=110).contains(&p.len()),
+            "2 s at 50/s, got {}",
+            p.len()
+        );
+    }
+}
