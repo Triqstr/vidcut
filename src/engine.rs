@@ -6,12 +6,14 @@ use std::path::Path;
 
 use ges::prelude::*;
 
-use crate::model::{Lane, Model, Ns, Source};
+use crate::model::{Lane, Model, Ns, Source, VideoFormat};
 
 pub struct Engine {
     timeline: ges::Timeline,
     layers: HashMap<Lane, ges::Layer>,
     assets: HashMap<String, ges::UriClipAsset>,
+    /// Picture size and rate the timeline is set to.
+    format: Option<VideoFormat>,
 }
 
 impl Engine {
@@ -26,6 +28,7 @@ impl Engine {
             timeline,
             layers,
             assets: HashMap::new(),
+            format: None,
         }
     }
 
@@ -47,7 +50,22 @@ impl Engine {
             return Err(format!("{} is a still image, not a video.", path.display()));
         }
         let formats = asset.supported_formats();
+        let video = asset.info().video_streams().first().map(|v| {
+            let rate = v.framerate();
+            let (fps_n, fps_d) = if rate.numer() > 0 && rate.denom() > 0 {
+                (rate.numer(), rate.denom())
+            } else {
+                (30, 1)
+            };
+            VideoFormat {
+                width: v.width(),
+                height: v.height(),
+                fps_n,
+                fps_d,
+            }
+        });
         let source = Source {
+            video,
             has_video: formats.contains(ges::TrackType::VIDEO),
             has_audio: formats.contains(ges::TrackType::AUDIO),
             duration: asset
@@ -67,6 +85,8 @@ impl Engine {
 
     /// Rebuilds the GES timeline so it matches `model`.
     pub fn sync(&mut self, model: &Model) -> Result<(), String> {
+        // Before adding clips, so they are sized to fill the picture.
+        self.set_video_format(model);
         for layer in self.layers.values() {
             for clip in layer.clips() {
                 let _ = layer.remove_clip(&clip);
@@ -100,6 +120,163 @@ impl Engine {
         }
         self.timeline.commit();
         Ok(())
+    }
+
+    /// The finished video uses the size and frame rate of the first video clip.
+    fn set_video_format(&mut self, model: &Model) {
+        let format = model
+            .clips()
+            .iter()
+            .filter(|c| c.lane == Lane::Video)
+            .find_map(|c| model.sources[c.source].video)
+            .or_else(|| model.sources.iter().find_map(|s| s.video));
+        if format == self.format {
+            return;
+        }
+        self.format = format;
+        let Some(f) = format else { return };
+        // H.264 needs even sizes.
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("width", (f.width.max(2) & !1) as i32)
+            .field("height", (f.height.max(2) & !1) as i32)
+            .field("framerate", gst::Fraction::new(f.fps_n, f.fps_d))
+            .build();
+        for track in self.timeline.tracks() {
+            if track.track_type() == ges::TrackType::VIDEO {
+                track.set_restriction_caps(&caps);
+            }
+        }
+    }
+}
+
+/// Encoders tried in order for the exported MP4.
+const H264_ENCODERS: &[&str] = &["x264enc", "openh264enc", "vah264enc", "vaapih264enc"];
+const AAC_ENCODERS: &[&str] = &["fdkaacenc", "avenc_aac", "voaacenc", "faac"];
+
+/// The first encoder from `names` that is installed. Its rank is raised if
+/// needed, because the MP4 writer skips encoders ranked "none" (like avenc_aac).
+fn first_available(names: &[&'static str]) -> Option<&'static str> {
+    names.iter().copied().find(|n| {
+        let Some(factory) = gst::ElementFactory::find(n) else {
+            return false;
+        };
+        if factory.rank() < gst::Rank::MARGINAL {
+            factory.set_rank(gst::Rank::MARGINAL);
+        }
+        true
+    })
+}
+
+/// A running export. Watch `pipeline()`'s bus for the end (EOS) or an error.
+pub struct Export {
+    pipeline: ges::Pipeline,
+    _engine: Engine,
+    duration: Ns,
+}
+
+impl Export {
+    /// Starts writing `model` to `out` as an MP4 (H.264 video, AAC sound).
+    pub fn start(model: &Model, out: &Path) -> Result<Export, String> {
+        if model.is_empty() {
+            return Err("There is nothing to export.".into());
+        }
+        let video_enc = first_available(H264_ENCODERS).ok_or(
+            "No H.264 video encoder is installed. Install the package gstreamer1.0-plugins-ugly.",
+        )?;
+        let audio_enc = first_available(AAC_ENCODERS)
+            .ok_or("No AAC audio encoder is installed. Install the package gstreamer1.0-libav.")?;
+
+        let mut engine = Engine::new();
+        engine.sync(model)?;
+
+        let container = gst_pbutils::EncodingContainerProfile::builder(
+            &gst::Caps::builder("video/quicktime")
+                .field("variant", "iso")
+                .build(),
+        )
+        .name("mp4")
+        .add_profile(
+            gst_pbutils::EncodingVideoProfile::builder(&gst::Caps::builder("video/x-h264").build())
+                .preset_name(video_enc)
+                .presence(0)
+                .build(),
+        )
+        .add_profile(
+            gst_pbutils::EncodingAudioProfile::builder(
+                &gst::Caps::builder("audio/mpeg")
+                    .field("mpegversion", 4i32)
+                    .build(),
+            )
+            .preset_name(audio_enc)
+            .presence(0)
+            .build(),
+        )
+        .build();
+
+        let uri = gst::glib::filename_to_uri(out, None)
+            .map_err(|e| format!("Cannot write {}: {e}", out.display()))?;
+        let pipeline = ges::Pipeline::new();
+        pipeline
+            .set_timeline(engine.timeline())
+            .map_err(|e| e.to_string())?;
+        pipeline
+            .set_render_settings(&uri, &container)
+            .map_err(|e| e.to_string())?;
+        pipeline
+            .set_mode(ges::PipelineFlags::RENDER)
+            .map_err(|e| e.to_string())?;
+
+        // Good quality at a sensible speed.
+        pipeline.connect_deep_element_added(|_, _, element| {
+            let name = element.factory().map(|f| f.name().to_string());
+            match name.as_deref() {
+                Some("x264enc") => {
+                    element.set_property_from_str("pass", "quant");
+                    element.set_property("quantizer", 20u32);
+                    element.set_property_from_str("speed-preset", "faster");
+                }
+                Some("avenc_aac" | "fdkaacenc" | "voaacenc")
+                    if element.find_property("bitrate").is_some() =>
+                {
+                    element.set_property_from_str("bitrate", "192000");
+                }
+                _ => {}
+            }
+        });
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|_| "The export could not start.".to_string())?;
+        Ok(Export {
+            pipeline,
+            _engine: engine,
+            duration: model.duration(),
+        })
+    }
+
+    pub fn pipeline(&self) -> &ges::Pipeline {
+        &self.pipeline
+    }
+
+    /// How far along the export is, from 0 to 1.
+    pub fn progress(&self) -> f64 {
+        let pos = self
+            .pipeline
+            .query_position::<gst::ClockTime>()
+            .map(|p| p.nseconds())
+            .unwrap_or(0);
+        (pos as f64 / self.duration.max(1) as f64).clamp(0.0, 1.0)
+    }
+
+    /// Stops the export (finished or not).
+    pub fn stop(&self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+impl Drop for Export {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -335,5 +512,48 @@ mod tests {
             "2 s at 50/s, got {}",
             p.len()
         );
+    }
+
+    #[test]
+    fn exports_an_mp4() {
+        init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("sample.mp4")).unwrap());
+        let a = m.add_source(e.probe(&media("sample.mp3")).unwrap());
+        let first = m.append(v).unwrap();
+        m.append(v).unwrap();
+        m.append(a).unwrap();
+        m.ungroup(&[first]).unwrap();
+        m.delete_range(SECOND / 2, SECOND).unwrap(); // 3.5 s left
+
+        let out = std::env::temp_dir().join(format!("vidcut-test-{}.mp4", std::process::id()));
+        let export = Export::start(&m, &out).unwrap();
+        let bus = export.pipeline().bus().unwrap();
+        let msg = bus
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(60),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("export finished in time");
+        if let gst::MessageView::Error(err) = msg.view() {
+            panic!("export failed: {} {:?}", err.error(), err.debug());
+        }
+        drop(export);
+
+        let written = Engine::new().probe(&out).unwrap();
+        std::fs::remove_file(&out).ok();
+        assert!(written.has_video && written.has_audio);
+        assert!(near(written.duration, m.duration()), "{}", written.duration);
+        let f = written.video.unwrap();
+        assert_eq!((f.width, f.height, f.fps_n, f.fps_d), (160, 120, 25, 1));
+    }
+
+    #[test]
+    fn export_of_empty_project_is_refused() {
+        init();
+        let out = std::env::temp_dir().join("vidcut-never.mp4");
+        assert!(Export::start(&Model::new(), &out).is_err());
+        assert!(!out.exists());
     }
 }

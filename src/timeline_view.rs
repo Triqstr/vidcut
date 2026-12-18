@@ -359,6 +359,7 @@ mod tests {
             duration: 10 * SECOND,
             has_video: true,
             has_audio: true,
+            video: None,
         });
         m.append(v).unwrap();
         m

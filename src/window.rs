@@ -13,6 +13,9 @@ use crate::engine::{self, Engine};
 use crate::model::{EditResult, Model, Ns, SECOND, format_time};
 use crate::timeline_view::{self as tv, Hit, ViewState};
 
+#[path = "window_files.rs"]
+mod files;
+
 const CSS: &str = "
 .preview { background-color: black; }
 .status { padding: 2px 8px; }
@@ -45,12 +48,24 @@ struct Inner {
     /// Dragging along the ruler: where the drag began.
     scrub_from: Cell<Option<(f64, f64)>>,
     bus_watch: OnceCell<gst::bus::BusWatchGuard>,
+    /// Where the project was last saved or opened from.
+    project_path: RefCell<Option<PathBuf>>,
+    /// Changed since the last save.
+    dirty: Cell<bool>,
+    /// The user chose to close without saving.
+    closing: Cell<bool>,
+    /// The export in progress, with its progress window.
+    export: RefCell<Option<files::Exporting>>,
 }
 
 /// Every action: name, shortcuts, what it does.
 type Handler = fn(&VidCutWindow);
 const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("import", &["<Control>i"], |w| w.choose_files()),
+    ("open", &["<Control>o"], |w| w.open()),
+    ("save", &["<Control>s"], |w| w.save(false)),
+    ("save-as", &["<Control><Shift>s"], |w| w.save(true)),
+    ("export", &["<Control>e"], |w| w.export()),
     ("play", &["space"], |w| w.toggle_play()),
     ("split", &["s"], |w| w.split()),
     ("ungroup", &["u"], |w| w.ungroup()),
@@ -103,13 +118,32 @@ impl VidCutWindow {
             Err(e) => eprintln!("vidcut: no video preview: {e}"),
         }
 
-        // Header bar: Import, Undo, Redo.
+        // Header bar: Open, Save, Import | Export, Undo, Redo.
         let header = gtk::HeaderBar::new();
+        header.pack_start(&text_button(
+            "Open…",
+            "vc.open",
+            "Open a saved project (Ctrl+O)",
+        ));
+        header.pack_start(&text_button(
+            "Save",
+            "vc.save",
+            "Save the project (Ctrl+S, or Ctrl+Shift+S to save a copy)",
+        ));
+        header.pack_start(&separator());
         header.pack_start(&text_button(
             "Import…",
             "vc.import",
             "Add MP4 or MP3 files (Ctrl+I)",
         ));
+        let export_button = text_button(
+            "Export MP4…",
+            "vc.export",
+            "Write the finished video (Ctrl+E)",
+        );
+        export_button.add_css_class("suggested-action");
+        header.pack_end(&export_button);
+        header.pack_end(&separator());
         header.pack_end(&icon_button(
             "edit-redo-symbolic",
             "vc.redo",
@@ -257,6 +291,10 @@ impl VidCutWindow {
                 started: Cell::new(false),
                 scrub_from: Cell::new(None),
                 bus_watch: OnceCell::new(),
+                project_path: RefCell::new(None),
+                dirty: Cell::new(false),
+                closing: Cell::new(false),
+                export: RefCell::new(None),
             }),
         };
         this.connect_actions();
@@ -441,9 +479,19 @@ impl VidCutWindow {
         // The window owns this object until it closes; then playback stops and it is freed.
         let keep_alive = RefCell::new(Some(self.clone()));
         inner.window.connect_close_request(move |_| {
-            if let Some(this) = keep_alive.take() {
-                let _ = this.inner.pipeline.set_state(gst::State::Null);
+            let Some(this) = keep_alive.borrow().clone() else {
+                return glib::Propagation::Proceed;
+            };
+            if this.inner.dirty.get() && !this.inner.closing.get() {
+                this.confirm_discard("Close without saving?", "Close without saving", |w| {
+                    w.inner.closing.set(true);
+                    w.inner.window.close();
+                });
+                return glib::Propagation::Stop;
             }
+            this.cancel_export();
+            let _ = this.inner.pipeline.set_state(gst::State::Null);
+            keep_alive.take();
             glib::Propagation::Proceed
         });
     }
@@ -674,6 +722,7 @@ impl VidCutWindow {
     /// Brings playback and the timeline in line with the model after any change.
     fn after_edit(&self) {
         let inner = &self.inner;
+        self.set_dirty(true);
         let was_playing = inner.playing.get();
         if was_playing {
             let _ = inner.pipeline.set_state(gst::State::Paused);
@@ -753,6 +802,7 @@ impl VidCutWindow {
         ] {
             enable(name, has);
         }
+        enable("export", has && inner.export.borrow().is_none());
         enable("ungroup", linked);
         enable("delete", selected || view.gap.is_some());
         enable("ripple", selected);

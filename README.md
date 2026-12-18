@@ -29,16 +29,25 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Zoom out / fit / in (Ctrl+wheel also zooms) | − ▢ + | - / 0 / + |
 | Clear selection and marks | | Esc |
 
+## Saving and exporting
+
+- **Save** (Ctrl+S) writes a small `.vidcut` project file that lists your
+  video and audio files and the edit. Ctrl+Shift+S saves a copy under a new name.
+- **Open…** (Ctrl+O) reopens a project. If you moved the video files, put them
+  next to the project file and VidCut finds them there. `vidcut myedit.vidcut`
+  also opens a project.
+- **Export MP4…** (Ctrl+E) writes the finished video: H.264 picture and AAC
+  sound, at the size and frame rate of the first video clip.
+
 ## Coming next
 
-- Export to MP4, save and reopen projects
 - A .deb package for Sparky Linux
 
 ## Running it on Sparky / Debian
 
 Libraries needed at run time:
 
-    sudo apt install libgtk-4-1 libges-1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
+    sudo apt install libgtk-4-1 libges-1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
 
 ## Building from source
 

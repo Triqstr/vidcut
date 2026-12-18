@@ -12,13 +12,15 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 /// Time in nanoseconds.
 pub type Ns = u64;
 pub const SECOND: Ns = 1_000_000_000;
 /// Pieces shorter than this (about one frame) are dropped rather than kept.
 pub const MIN_LEN: Ns = 40_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Lane {
     Video,
     Audio,
@@ -37,6 +39,15 @@ impl Lane {
     }
 }
 
+/// Picture size and frame rate of a video file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoFormat {
+    pub width: u32,
+    pub height: u32,
+    pub fps_n: i32,
+    pub fps_d: i32,
+}
+
 /// An imported file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source {
@@ -45,6 +56,8 @@ pub struct Source {
     pub duration: Ns,
     pub has_video: bool,
     pub has_audio: bool,
+    /// Size and frame rate, when the file has video.
+    pub video: Option<VideoFormat>,
 }
 
 impl Source {
@@ -57,7 +70,7 @@ impl Source {
 }
 
 /// A piece of a source file placed on the timeline.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: u64,
     /// Index into `Model::sources`.
@@ -408,6 +421,74 @@ impl Model {
     }
 }
 
+/// What a saved project (.vidcut file) holds.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ProjectFile {
+    pub format: String,
+    pub version: u32,
+    /// The files used, in order; clips refer to them by position.
+    pub sources: Vec<PathBuf>,
+    pub clips: Vec<Clip>,
+}
+
+pub const PROJECT_FORMAT: &str = "vidcut-project";
+pub const PROJECT_VERSION: u32 = 1;
+
+impl Model {
+    /// The project as it would be saved. Undo history is not saved.
+    pub fn to_file(&self) -> ProjectFile {
+        ProjectFile {
+            format: PROJECT_FORMAT.into(),
+            version: PROJECT_VERSION,
+            sources: self.sources.iter().map(|s| s.path.clone()).collect(),
+            clips: self.state.clips.clone(),
+        }
+    }
+
+    /// Rebuilds a project from a saved file. `sources` are the files of
+    /// `file.sources`, read again, in the same order.
+    pub fn from_file(file: &ProjectFile, sources: Vec<Source>) -> EditResult<Model> {
+        if file.format != PROJECT_FORMAT {
+            return Err("This is not a VidCut project.".into());
+        }
+        if file.version > PROJECT_VERSION {
+            return Err("This project was saved by a newer VidCut.".into());
+        }
+        if sources.len() != file.sources.len() {
+            return Err("Some files of this project could not be read.".into());
+        }
+        let mut clips = file.clips.clone();
+        for c in &mut clips {
+            let src = sources
+                .get(c.source)
+                .ok_or("The project refers to a file it doesn't list.")?;
+            // A file can read a few milliseconds shorter on another system: trim to fit.
+            if c.inpoint >= src.duration {
+                return Err(format!(
+                    "{} is shorter than when it was edited.",
+                    src.file_name()
+                ));
+            }
+            c.duration = c.duration.min(src.duration - c.inpoint);
+            if c.linked && !(src.has_video && src.has_audio) {
+                c.linked = false;
+            }
+        }
+        let next_id = clips.iter().map(|c| c.id).max().unwrap_or(0);
+        let mut state = State { clips, next_id };
+        if !state.is_valid() {
+            return Err("The project has clips on top of each other.".into());
+        }
+        state.sort();
+        Ok(Model {
+            sources,
+            state,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        })
+    }
+}
+
 /// See `Model::gap_at`.
 fn gap_in(s: &State, lane: Lane, t: Ns) -> Option<(Ns, Ns)> {
     let in_lane = || s.clips.iter().filter(move |c| c.in_lane(lane));
@@ -480,6 +561,7 @@ mod tests {
             duration: secs * S,
             has_video: video,
             has_audio: audio,
+            video: None,
         }
     }
 
@@ -717,5 +799,45 @@ mod tests {
         assert!(!m.can_redo());
         assert!(m.undo() && m.undo() && !m.undo());
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn save_and_reopen() {
+        let (mut m, id) = one_video();
+        m.ungroup(&[id]).unwrap();
+        m.split(&[], 4 * S).unwrap();
+        let file = m.to_file();
+        let json = serde_json::to_string(&file).unwrap();
+        let back: ProjectFile = serde_json::from_str(&json).unwrap();
+        let sources = m.sources.clone();
+        let m2 = Model::from_file(&back, sources.clone()).unwrap();
+        assert_eq!(m2.clips(), m.clips());
+        assert!(!m2.can_undo());
+
+        // New edits after reopening get fresh ids.
+        let mut m2 = m2;
+        let new = m2.split(&[], 2 * S).unwrap();
+        assert!(new.iter().all(|n| m.clip(*n).is_none()));
+
+        // A file that got slightly shorter is trimmed to fit.
+        let mut shorter = sources.clone();
+        shorter[0].duration = 9 * S;
+        let m3 = Model::from_file(&back, shorter).unwrap();
+        assert_eq!(m3.duration(), 9 * S);
+        // A file that is missing is an error.
+        assert!(Model::from_file(&back, vec![]).is_err());
+    }
+
+    #[test]
+    fn rejects_foreign_or_broken_files() {
+        let (m, _) = one_video();
+        let mut f = m.to_file();
+        f.format = "something-else".into();
+        assert!(Model::from_file(&f, m.sources.clone()).is_err());
+        let mut f = m.to_file();
+        let mut c = f.clips[0].clone();
+        c.id = 99;
+        f.clips.push(c);
+        assert!(Model::from_file(&f, m.sources.clone()).is_err(), "overlap");
     }
 }

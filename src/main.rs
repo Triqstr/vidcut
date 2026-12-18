@@ -35,7 +35,16 @@ fn main() -> glib::ExitCode {
         let win = window::VidCutWindow::new(app);
         win.present();
         let paths: Vec<_> = files.iter().filter_map(|f| f.path()).collect();
-        win.import_files(&paths);
+        // A saved project opens; video and audio files are imported.
+        let (projects, media): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .partition(|p| p.extension().is_some_and(|e| e == "vidcut"));
+        if let Some(project) = projects.first() {
+            win.open_path(project);
+        }
+        if !media.is_empty() {
+            win.import_files(&media);
+        }
     });
 
     app.run()
