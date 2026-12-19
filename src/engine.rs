@@ -136,7 +136,12 @@ impl Engine {
                 let rate = clip.speed;
                 let mut effects = Vec::new();
                 if tracks.contains(ges::TrackType::VIDEO) {
-                    effects.push(format!("videorate rate={rate}"));
+                    // videorate counts from the start of what it is given, so a
+                    // section from the middle of a file froze, then jumped
+                    // ahead. "single-segment" makes everything start at 0.
+                    effects.push(format!(
+                        "identity single-segment=true ! videorate rate={rate}"
+                    ));
                 }
                 if tracks.contains(ges::TrackType::AUDIO) {
                     // "tempo" changes speed but keeps voices at their normal pitch.
@@ -712,5 +717,81 @@ mod tests {
         let written = export_to_temp(&m, "speed");
         assert!(near(written.duration, 5 * SECOND), "{}", written.duration);
         assert!(written.has_video && written.has_audio);
+    }
+
+    /// The number drawn on each frame of tests/media/counter.mp4 (10 black
+    /// or white bars, one bit each), for every frame of a video file.
+    fn frame_numbers(path: &Path) -> Vec<u32> {
+        use gst_app::AppSink;
+        let uri = gst::glib::filename_to_uri(path, None).unwrap();
+        let pipeline = gst::parse::launch(&format!(
+            "uridecodebin uri={uri} caps=video/x-raw ! videoconvert ! \
+             video/x-raw,format=GRAY8 ! appsink name=s sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Bin>()
+        .unwrap();
+        let sink = pipeline
+            .by_name("s")
+            .unwrap()
+            .downcast::<AppSink>()
+            .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let mut out = Vec::new();
+        while let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_seconds(10)) {
+            let st = sample.caps().unwrap().structure(0).unwrap().to_owned();
+            let w = st.get::<i32>("width").unwrap() as usize;
+            let h = st.get::<i32>("height").unwrap() as usize;
+            let stride = w.div_ceil(4) * 4;
+            let buf = sample.buffer().unwrap().map_readable().unwrap();
+            let row = &buf[(h / 2) * stride..];
+            let n = (0..10)
+                .filter(|bit| row[bit * w / 10 + w / 20] > 128)
+                .map(|bit| 1 << bit)
+                .sum();
+            out.push(n);
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        out
+    }
+
+    #[test]
+    fn sped_up_middle_section_plays_smoothly() {
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("counter.mp4")).unwrap()); // 4 s, 30 fps
+        m.append(v).unwrap();
+        // 1-3 s at double speed: 0-1 s, then 1-2 s shows 1-3 s, then 2-3 s.
+        m.set_speed_range(SECOND, 3 * SECOND, 2.0).unwrap();
+        let out = std::env::temp_dir().join(format!("vidcut-smooth-{}.mp4", std::process::id()));
+        let export = Export::start(&m, &out).unwrap();
+        let msg = export
+            .pipeline()
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(60),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("export finished in time");
+        assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
+        drop(export);
+        let frames = frame_numbers(&out);
+        std::fs::remove_file(&out).ok();
+        assert_eq!(frames.len(), 90, "3 s at 30 frames a second");
+        // Allow a frame or two of rounding, but no freezing or jumping.
+        let expected = |i: usize| match i {
+            0..30 => i,
+            30..60 => 30 + (i - 30) * 2,
+            _ => 90 + (i - 60),
+        };
+        for (i, &n) in frames.iter().enumerate() {
+            let want = expected(i) as i64;
+            assert!(
+                (n as i64 - want).abs() <= 2,
+                "frame {i} shows picture {n}, expected {want}: {frames:?}"
+            );
+        }
     }
 }
