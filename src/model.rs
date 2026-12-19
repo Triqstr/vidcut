@@ -147,7 +147,7 @@ struct State {
 /// A coloured box drawn over the video, to hide part of the picture.
 /// Position and size are fractions of the picture (0 to 1), so they fit any
 /// video size.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CoverBox {
     pub id: u64,
     pub x: f64,
@@ -159,19 +159,168 @@ pub struct CoverBox {
     /// When it shows; `end: None` means to the end of the video.
     pub start: Ns,
     pub end: Option<Ns>,
+    /// For a moving box: where it is at given moments, in time order. In
+    /// between, it glides from one to the next. Empty: it stays at x, y.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<BoxKey>,
 }
+
+/// Where a moving box is at one moment, and whether it shows from then on.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BoxKey {
+    /// Time on the timeline.
+    pub t: Ns,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    #[serde(default = "shown")]
+    pub visible: bool,
+}
+
+fn shown() -> bool {
+    true
+}
+
+/// A box's place and size, as fractions of the picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Rect {
+    /// Kept inside the picture and at least `MIN_BOX` big.
+    pub fn clamped(self) -> Rect {
+        let w = self.w.clamp(MIN_BOX, 1.0);
+        let h = self.h.clamp(MIN_BOX, 1.0);
+        Rect {
+            x: self.x.clamp(0.0, 1.0 - w),
+            y: self.y.clamp(0.0, 1.0 - h),
+            w,
+            h,
+        }
+    }
+}
+
+/// Two keys closer than this are the same moment (about one frame).
+pub const KEY_SNAP: Ns = 20_000_000;
 
 /// Smallest box: 2% of the picture each way.
 pub const MIN_BOX: f64 = 0.02;
 
 impl CoverBox {
-    /// Keeps the box inside the picture and at least `MIN_BOX` big.
+    /// Keeps the box (and every moving point) inside the picture and at
+    /// least `MIN_BOX` big, with the points in time order.
     pub fn clamped(mut self) -> Self {
-        self.w = self.w.clamp(MIN_BOX, 1.0);
-        self.h = self.h.clamp(MIN_BOX, 1.0);
-        self.x = self.x.clamp(0.0, 1.0 - self.w);
-        self.y = self.y.clamp(0.0, 1.0 - self.h);
+        let r = self.base().clamped();
+        (self.x, self.y, self.w, self.h) = (r.x, r.y, r.w, r.h);
+        for k in &mut self.keys {
+            let r = Rect {
+                x: k.x,
+                y: k.y,
+                w: k.w,
+                h: k.h,
+            }
+            .clamped();
+            (k.x, k.y, k.w, k.h) = (r.x, r.y, r.w, r.h);
+        }
+        self.keys.sort_by_key(|k| k.t);
         self
+    }
+
+    /// The still position (used when the box doesn't move).
+    pub fn base(&self) -> Rect {
+        Rect {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    /// Where the box is at `t`, gliding between its points.
+    pub fn rect_at(&self, t: Ns) -> Rect {
+        let keys = &self.keys;
+        let r = |k: &BoxKey| Rect {
+            x: k.x,
+            y: k.y,
+            w: k.w,
+            h: k.h,
+        };
+        match keys.iter().position(|k| k.t > t) {
+            _ if keys.is_empty() => self.base(),
+            Some(0) => r(&keys[0]),
+            None => r(keys.last().unwrap()),
+            Some(i) => {
+                let (a, b) = (&keys[i - 1], &keys[i]);
+                let f = (t - a.t) as f64 / (b.t - a.t).max(1) as f64;
+                let mix = |p: f64, q: f64| p + (q - p) * f;
+                Rect {
+                    x: mix(a.x, b.x),
+                    y: mix(a.y, b.y),
+                    w: mix(a.w, b.w),
+                    h: mix(a.h, b.h),
+                }
+            }
+        }
+    }
+
+    /// Whether the box is switched on at `t` (the last point at or before
+    /// `t` decides; before the first point, the first one does).
+    pub fn visible_at(&self, t: Ns) -> bool {
+        self.keys
+            .iter()
+            .rev()
+            .find(|k| k.t <= t)
+            .or(self.keys.first())
+            .is_none_or(|k| k.visible)
+    }
+
+    /// Puts the box at `rect` at moment `t`. A box that doesn't move yet
+    /// just moves (and remembers this as its first point).
+    pub fn place_at(&mut self, t: Ns, rect: Rect) {
+        let rect = rect.clamped();
+        let visible = self.visible_at(t);
+        if self.keys.is_empty() {
+            (self.x, self.y, self.w, self.h) = (rect.x, rect.y, rect.w, rect.h);
+        }
+        self.set_key(BoxKey {
+            t,
+            x: rect.x,
+            y: rect.y,
+            w: rect.w,
+            h: rect.h,
+            visible,
+        });
+    }
+
+    /// Switches the box on or off from moment `t`.
+    pub fn show_from(&mut self, t: Ns, visible: bool) {
+        let r = self.rect_at(t);
+        self.set_key(BoxKey {
+            t,
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+            visible,
+        });
+    }
+
+    fn set_key(&mut self, key: BoxKey) {
+        self.keys.retain(|k| k.t.abs_diff(key.t) >= KEY_SNAP);
+        self.keys.push(key);
+        self.keys.sort_by_key(|k| k.t);
+    }
+
+    /// Forgets the movement: the box stays where it is at `t`, always shown.
+    pub fn stop_moving(&mut self, t: Ns) {
+        let r = self.rect_at(t);
+        (self.x, self.y, self.w, self.h) = (r.x, r.y, r.w, r.h);
+        self.keys.clear();
     }
 
     /// Where the box ends on a timeline `duration` long.
@@ -548,9 +697,17 @@ impl Model {
         })
     }
 
+    /// Changes one box with `f`, as one undoable edit.
+    pub fn change_box(&mut self, id: u64, f: impl FnOnce(&mut CoverBox)) -> EditResult<()> {
+        let mut b = self.cover_box(id).cloned().ok_or("That box is gone.")?;
+        f(&mut b);
+        self.update_box(b)
+    }
+
     /// Replaces a cover box with a changed copy.
     pub fn update_box(&mut self, b: CoverBox) -> EditResult<()> {
-        if self.cover_box(b.id) == Some(&b.clamped()) {
+        let b = b.clamped();
+        if self.cover_box(b.id) == Some(&b) {
             return Err("The box did not change.".into());
         }
         self.edit(|s| {
@@ -559,7 +716,7 @@ impl Model {
                 .iter_mut()
                 .find(|o| o.id == b.id)
                 .ok_or("That box is gone.")?;
-            *old = b.clamped();
+            *old = b;
             Ok(())
         })
     }
@@ -787,7 +944,7 @@ impl Model {
                 c.linked = false;
             }
         }
-        let boxes: Vec<CoverBox> = file.boxes.iter().map(|b| b.clamped()).collect();
+        let boxes: Vec<CoverBox> = file.boxes.iter().map(|b| b.clone().clamped()).collect();
         let next_id = clips
             .iter()
             .map(|c| c.id)
@@ -1314,9 +1471,10 @@ mod tests {
             color: 0x112233,
             start: 2 * S,
             end: None,
+            keys: Vec::new(),
         };
         let id = m.add_box(b).unwrap();
-        let got = *m.cover_box(id).unwrap();
+        let got = m.cover_box(id).unwrap().clone();
         // Kept inside the picture and not too small.
         assert!((got.x - 0.7).abs() < 1e-9 && got.y == 0.0 && got.h == MIN_BOX);
         assert!(got.shows_at(9 * S, m.duration()) && !got.shows_at(S, m.duration()));
@@ -1339,6 +1497,53 @@ mod tests {
         assert!(m.boxes().is_empty());
         m.undo();
         assert_eq!(m.boxes().len(), 1);
+    }
+
+    #[test]
+    fn moving_boxes() {
+        let still = CoverBox {
+            id: 1,
+            x: 0.1,
+            y: 0.1,
+            w: 0.2,
+            h: 0.2,
+            color: 0,
+            start: 0,
+            end: None,
+            keys: Vec::new(),
+        };
+        let r = |x: f64| Rect {
+            x,
+            y: 0.1,
+            w: 0.2,
+            h: 0.2,
+        };
+        let mut b = still.clone();
+        // The first drag only moves it.
+        b.place_at(S, r(0.2));
+        assert_eq!(b.rect_at(0), r(0.2));
+        assert_eq!(b.rect_at(9 * S), r(0.2));
+        // A second drag at another moment: it glides between the two.
+        b.place_at(3 * S, r(0.6));
+        assert!((b.rect_at(2 * S).x - 0.4).abs() < 1e-9);
+        assert_eq!(b.rect_at(5 * S), r(0.6));
+        // Dragging again at (almost) the same moment replaces that point.
+        b.place_at(3 * S + 1000, r(0.5));
+        assert_eq!(b.keys.len(), 2);
+        // Off from 4 s, on again from 6 s.
+        b.show_from(4 * S, false);
+        b.show_from(6 * S, true);
+        assert!(b.visible_at(3 * S) && !b.visible_at(5 * S) && b.visible_at(7 * S));
+        assert_eq!(b.rect_at(5 * S), r(0.5), "a hidden box keeps its place");
+        // Stop moving: still where it is at the red line, always shown.
+        b.stop_moving(2 * S);
+        assert!(b.keys.is_empty() && b.visible_at(5 * S));
+        assert!((b.rect_at(0).x - 0.35).abs() < 1e-6);
+        // Old project files without points still read.
+        let json = serde_json::to_string(&still).unwrap();
+        assert!(!json.contains("keys"));
+        let back: CoverBox = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, still);
     }
 
     #[test]

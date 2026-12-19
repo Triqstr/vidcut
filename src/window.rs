@@ -127,6 +127,9 @@ pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("box-colour", &[], |w| w.box_colour()),
     ("box-time", &[], |w| w.box_time()),
     ("delete-box", &[], |w| w.delete_box()),
+    ("box-hide", &[], |w| w.box_show(false)),
+    ("box-show", &[], |w| w.box_show(true)),
+    ("box-still", &[], |w| w.box_still()),
     ("help", &["F1"], |w| {
         crate::help::show(w.inner.window.upcast_ref(), 0)
     }),
@@ -1443,6 +1446,13 @@ impl VidCutWindow {
         enable("box-colour", box_sel);
         enable("box-time", box_sel);
         enable("delete-box", box_sel);
+        let sel_box = view.box_sel.and_then(|id| model.cover_box(id));
+        enable("box-hide", box_sel);
+        enable("box-show", box_sel);
+        enable(
+            "box-still",
+            sel_box.is_some_and(|b| b.keys.len() > 1 || b.keys.iter().any(|k| !k.visible)),
+        );
         let sound = view.selection.iter().any(|&id| model.has_sound(id));
         enable("volume-ref", sound);
         enable("volume", sound);
@@ -1815,6 +1825,9 @@ fn menu_button() -> gtk::MenuButton {
     boxes.append_item(&item("Add cover box", "vc.add-box", "b"));
     boxes.append(Some("Box colour…"), Some("vc.box-colour"));
     boxes.append(Some("Show box during marked range"), Some("vc.box-time"));
+    boxes.append(Some("Hide box from here"), Some("vc.box-hide"));
+    boxes.append(Some("Show box from here"), Some("vc.box-show"));
+    boxes.append(Some("Stop box moving"), Some("vc.box-still"));
     boxes.append_item(&item("Delete box", "vc.delete-box", "Delete"));
     menu.append_section(Some("Cover boxes"), &boxes);
     let popover = gtk::PopoverMenu::from_model(Some(&menu));

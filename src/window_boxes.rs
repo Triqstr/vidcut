@@ -5,17 +5,27 @@ use gtk::gdk;
 use gtk::prelude::*;
 
 use super::VidCutWindow;
-use crate::model::CoverBox;
+use crate::model::{CoverBox, Rect};
 
 /// How close (in screen pixels) to a box's bottom-right corner counts as
 /// grabbing the corner.
 const CORNER: f64 = 14.0;
 
 /// What a drag on the preview is doing.
+/// Which box, and where it is being dragged to.
 #[derive(Clone, Copy)]
 pub(crate) enum BoxDrag {
-    Move(CoverBox),
-    Resize(CoverBox),
+    Move(u64, Rect),
+    Resize(u64, Rect),
+}
+
+/// A box as seen at the red line.
+#[derive(Clone, Copy)]
+struct Seen {
+    id: u64,
+    rect: Rect,
+    color: u32,
+    visible: bool,
 }
 
 impl VidCutWindow {
@@ -60,7 +70,7 @@ impl VidCutWindow {
             let Some(this) = Self::from_weak(&w) else {
                 return;
             };
-            let cursor = match this.box_at(x, y) {
+            let cursor = match this.box_at(x, y).map(|(b, c)| (b.id, c)) {
                 Some((_, true)) => "nwse-resize",
                 Some((_, false)) => "grab",
                 None => "default",
@@ -80,8 +90,9 @@ impl VidCutWindow {
         Some(((width - w) / 2.0, (height - h) / 2.0, w, h))
     }
 
-    /// Boxes that show at the red line, the dragged one as it is being dragged.
-    fn visible_boxes(&self) -> Vec<CoverBox> {
+    /// Boxes during their time at the red line (also switched-off ones, so
+    /// they can be selected), the dragged one as it is being dragged.
+    fn visible_boxes(&self) -> Vec<Seen> {
         let (Ok(model), Ok(view)) = (self.inner.model.try_borrow(), self.inner.view.try_borrow())
         else {
             return Vec::new();
@@ -91,9 +102,14 @@ impl VidCutWindow {
             .boxes()
             .iter()
             .filter(|b| b.shows_at(t, d))
-            .map(|b| match view.box_drag {
-                Some(BoxDrag::Move(n) | BoxDrag::Resize(n)) if n.id == b.id => n,
-                _ => *b,
+            .map(|b| Seen {
+                id: b.id,
+                rect: match view.box_drag {
+                    Some(BoxDrag::Move(id, r) | BoxDrag::Resize(id, r)) if id == b.id => r,
+                    _ => b.rect_at(t),
+                },
+                color: b.color,
+                visible: b.visible_at(t),
             })
             .collect()
     }
@@ -107,10 +123,27 @@ impl VidCutWindow {
             Err(_) => return,
         };
         for b in self.visible_boxes() {
-            let (x, y, bw, bh) = (left + b.x * w, top + b.y * h, b.w * w, b.h * h);
+            let r = b.rect;
+            let (x, y, bw, bh) = (left + r.x * w, top + r.y * h, r.w * w, r.h * h);
+            let is_sel = selected == Some(b.id);
+            if !b.visible {
+                // Switched off here: a faint dotted outline, so it can still
+                // be found and switched on again.
+                if is_sel || !dragging {
+                    cr.set_source_rgba(1.0, 1.0, 1.0, if is_sel { 0.9 } else { 0.45 });
+                    cr.set_line_width(1.0);
+                    cr.set_dash(&[2.0, 4.0], 0.0);
+                    cr.rectangle(x + 0.5, y + 0.5, bw - 1.0, bh - 1.0);
+                    cr.stroke().ok();
+                    cr.set_dash(&[], 0.0);
+                }
+                if !is_sel {
+                    continue;
+                }
+            }
             // While dragging, the preview still shows the old place: draw
             // the box itself at the new one.
-            if dragging && selected == Some(b.id) {
+            if dragging && is_sel && b.visible {
                 let c = b.color;
                 cr.set_source_rgb(
                     ((c >> 16) & 0xff) as f64 / 255.0,
@@ -120,7 +153,9 @@ impl VidCutWindow {
                 cr.rectangle(x, y, bw, bh);
                 cr.fill().ok();
             }
-            let is_sel = selected == Some(b.id);
+            if !b.visible {
+                continue;
+            }
             // Outline in white over black so it shows on any colour.
             for (shade, width, dash) in [(0.0, 3.0, false), (1.0, 1.0, !is_sel)] {
                 cr.set_source_rgb(shade, shade, shade);
@@ -143,11 +178,12 @@ impl VidCutWindow {
     }
 
     /// The topmost box under (x, y), and whether it is its corner.
-    fn box_at(&self, x: f64, y: f64) -> Option<(CoverBox, bool)> {
+    fn box_at(&self, x: f64, y: f64) -> Option<(Seen, bool)> {
         let a = &self.inner.box_area;
         let (left, top, w, h) = self.video_rect(a.width() as f64, a.height() as f64)?;
         self.visible_boxes().into_iter().rev().find_map(|b| {
-            let (bx, by, bw, bh) = (left + b.x * w, top + b.y * h, b.w * w, b.h * h);
+            let r = b.rect;
+            let (bx, by, bw, bh) = (left + r.x * w, top + r.y * h, r.w * w, r.h * h);
             let corner = (x - (bx + bw)).abs() <= CORNER && (y - (by + bh)).abs() <= CORNER;
             let inside = x >= bx && x <= bx + bw && y >= by && y <= by + bh;
             (inside || corner).then_some((b, corner))
@@ -161,9 +197,9 @@ impl VidCutWindow {
             view.box_sel = hit.map(|(b, _)| b.id);
             view.box_drag = hit.map(|(b, corner)| {
                 if corner {
-                    BoxDrag::Resize(b)
+                    BoxDrag::Resize(b.id, b.rect)
                 } else {
-                    BoxDrag::Move(b)
+                    BoxDrag::Move(b.id, b.rect)
                 }
             });
             if hit.is_some() {
@@ -174,8 +210,8 @@ impl VidCutWindow {
         }
         if hit.is_some() {
             self.set_status(
-                "Box selected. Drag it to move it, drag its corner to resize it. \
-                 Menu ▸ Box colour… changes its colour, Delete removes it.",
+                "Box selected. Drag it to move it, drag its corner to resize it. For something \
+                 that moves: move the red line on and drag the box again, it glides in between.",
             );
         }
         self.update_actions();
@@ -193,22 +229,25 @@ impl VidCutWindow {
         let mut view = self.inner.view.borrow_mut();
         let Some(drag) = view.box_drag else { return };
         let model = self.inner.model.borrow();
-        let Some(&orig) = model.cover_box(match drag {
-            BoxDrag::Move(b) | BoxDrag::Resize(b) => b.id,
-        }) else {
+        let id = match drag {
+            BoxDrag::Move(id, _) | BoxDrag::Resize(id, _) => id,
+        };
+        let Some(orig) = model.cover_box(id).map(|b| b.rect_at(view.playhead)) else {
             return;
         };
         view.box_drag = Some(match drag {
-            BoxDrag::Move(_) => BoxDrag::Move(
-                CoverBox {
+            BoxDrag::Move(..) => BoxDrag::Move(
+                id,
+                Rect {
                     x: orig.x + fx,
                     y: orig.y + fy,
                     ..orig
                 }
                 .clamped(),
             ),
-            BoxDrag::Resize(_) => BoxDrag::Resize(
-                CoverBox {
+            BoxDrag::Resize(..) => BoxDrag::Resize(
+                id,
+                Rect {
                     w: (orig.w + fx).min(1.0 - orig.x),
                     h: (orig.h + fy).min(1.0 - orig.y),
                     ..orig
@@ -222,13 +261,24 @@ impl VidCutWindow {
     }
 
     fn box_drag_end(&self) {
-        let drag = self.inner.view.borrow_mut().box_drag.take();
-        let Some(BoxDrag::Move(b) | BoxDrag::Resize(b)) = drag else {
+        let (drag, t) = {
+            let mut view = self.inner.view.borrow_mut();
+            (view.box_drag.take(), view.playhead)
+        };
+        let Some(BoxDrag::Move(id, rect) | BoxDrag::Resize(id, rect)) = drag else {
             return;
         };
-        let moved = self.inner.model.borrow().cover_box(b.id) != Some(&b);
+        let moved = self
+            .inner
+            .model
+            .borrow()
+            .cover_box(id)
+            .is_some_and(|b| b.rect_at(t) != rect);
         if moved {
-            self.run_edit("Box changed.", |m, _| m.update_box(b));
+            self.run_edit(
+                "Box placed here. For something that moves: move the red line on and drag the box again.",
+                |m, _| m.change_box(id, |b| b.place_at(t, rect)),
+            );
         }
         self.inner.box_area.queue_draw();
     }
@@ -253,6 +303,7 @@ impl VidCutWindow {
             color: 0x000000,
             start,
             end,
+            keys: Vec::new(),
         };
         let mut new_id = None;
         let when = if end.is_some() {
@@ -262,7 +313,7 @@ impl VidCutWindow {
         };
         if self.run_edit(
             &format!("Box added. Drag it to move it, drag its corner to resize it. {when}"),
-            |m, _| m.add_box(b).map(|id| new_id = Some(id)),
+            |m, _| m.add_box(b.clone()).map(|id| new_id = Some(id)),
         ) {
             {
                 let mut view = self.inner.view.borrow_mut();
@@ -281,7 +332,7 @@ impl VidCutWindow {
 
     pub(super) fn selected_box(&self) -> Option<CoverBox> {
         let id = self.inner.view.borrow().box_sel?;
-        self.inner.model.borrow().cover_box(id).copied()
+        self.inner.model.borrow().cover_box(id).cloned()
     }
 
     pub(super) fn delete_box(&self) {
@@ -306,7 +357,13 @@ impl VidCutWindow {
             Some((a, e)) => (a, Some(e), "The box now shows during the marked range."),
             None => (0, None, "The box now shows for the whole video."),
         };
-        self.run_edit(done, |m, _| m.update_box(CoverBox { start, end, ..b }));
+        self.run_edit(done, |m, _| {
+            m.update_box(CoverBox {
+                start,
+                end,
+                ..b.clone()
+            })
+        });
         self.inner.box_area.queue_draw();
     }
 
@@ -340,10 +397,40 @@ impl VidCutWindow {
                 let color =
                     (byte(rgba.red()) << 16) | (byte(rgba.green()) << 8) | byte(rgba.blue());
                 this.run_edit("Box colour changed.", |m, _| {
-                    m.update_box(CoverBox { color, ..b })
+                    m.update_box(CoverBox { color, ..b.clone() })
                 });
                 this.inner.box_area.queue_draw();
             },
         );
+    }
+
+    /// Switches the selected box off (or on) from the red line onwards.
+    pub(super) fn box_show(&self, visible: bool) {
+        let Some(b) = self.selected_box() else {
+            self.set_status("Click a box on the picture to select it first.");
+            return;
+        };
+        let t = self.inner.view.borrow().playhead;
+        let done = if visible {
+            "The box shows again from here."
+        } else {
+            "The box is hidden from here (a dotted outline shows where it is). Use Show box from here to bring it back."
+        };
+        self.run_edit(done, |m, _| m.change_box(b.id, |b| b.show_from(t, visible)));
+        self.update_actions();
+        self.inner.box_area.queue_draw();
+    }
+
+    /// Makes the selected box stand still where it is at the red line.
+    pub(super) fn box_still(&self) {
+        let Some(b) = self.selected_box() else {
+            self.set_status("Click a box on the picture to select it first.");
+            return;
+        };
+        let t = self.inner.view.borrow().playhead;
+        self.run_edit("The box stays still now.", |m, _| {
+            m.change_box(b.id, |b| b.stop_moving(t))
+        });
+        self.inner.box_area.queue_draw();
     }
 }

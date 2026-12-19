@@ -200,7 +200,15 @@ Select clips and choose <b>Menu ▸ Volume…</b> (or press V). Drag the slider,
     },
     Topic {
         title: "Cover boxes",
-        actions: &["add-box", "box-colour", "box-time", "delete-box"],
+        actions: &[
+            "add-box",
+            "box-colour",
+            "box-time",
+            "delete-box",
+            "box-hide",
+            "box-show",
+            "box-still",
+        ],
         body: "Cover boxes hide part of the picture, for example a name, a number plate or a screen you don't want shown. You can have as many as you like.
 
 <b>Add a box</b>
@@ -211,6 +219,18 @@ Select clips and choose <b>Menu ▸ Volume…</b> (or press V). Drag the slider,
 • Drag the box on the picture to move it.
 • Drag its bottom-right corner (the small white square) to make it any size.
 • Click a box to select it; it gets a solid outline.
+
+<b>Follow something that moves</b>
+1. Put the red line where the thing first appears and drag the box over it.
+2. Move the red line on to where the thing has moved (play, or use the arrow keys or comma/period).
+3. Drag the box over it again. VidCut remembers where the box was at each moment and glides it smoothly in between.
+4. Repeat wherever the thing changes direction or speed. Dragging again at the same moment just corrects that spot.
+Play it back to check, and drag again wherever it slips.
+
+<b>Hide and show it</b>
+• <b>Menu ▸ Hide box from here</b> switches the selected box off from the red line onwards, for example when the thing leaves the screen. A dotted outline shows where it is, so you can still click it.
+• <b>Menu ▸ Show box from here</b> switches it on again.
+• <b>Menu ▸ Stop box moving</b> forgets the movement: the box stays where it is at the red line, always shown.
 
 <b>Change it</b>
 • <b>Menu ▸ Box colour…</b> picks its colour.

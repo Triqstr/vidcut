@@ -244,14 +244,18 @@ impl Engine {
             clip.set_child_property("foreground-color", (0xff00_0000u32 | b.color).to_value())
                 .map_err(|e| format!("Cannot colour a box: {e}"))?;
             let px = |v: f64, full: f64| (v * full).round() as i32;
+            let r = b.rect_at(b.start);
             for (name, value) in [
-                ("posx", px(b.x, fw)),
-                ("posy", px(b.y, fh)),
-                ("width", px(b.w, fw).max(2)),
-                ("height", px(b.h, fh).max(2)),
+                ("posx", px(r.x, fw)),
+                ("posy", px(r.y, fh)),
+                ("width", px(r.w, fw).max(2)),
+                ("height", px(r.h, fh).max(2)),
             ] {
                 clip.set_child_property(name, value.to_value())
                     .map_err(|e| format!("Cannot place a box: {e}"))?;
+            }
+            if !b.keys.is_empty() {
+                animate_box(&clip, b, end, fw, fh)?;
             }
             self.box_clips.push((layer, clip));
         }
@@ -626,6 +630,53 @@ pub fn waveform(uri: &str) -> Result<Waveform, String> {
             .push(((power / count as f64).sqrt() as f32).min(1.0));
     }
     Ok(wave)
+}
+
+/// Makes a moving box glide: its place, size and on/off follow the box's
+/// points, using GStreamer control sources on the box's picture.
+fn animate_box(clip: &ges::Clip, b: &CoverBox, end: Ns, fw: f64, fh: f64) -> Result<(), String> {
+    use gst_controller::prelude::*;
+    let source = clip
+        .children(false)
+        .into_iter()
+        .find_map(|c| c.downcast::<ges::TrackElement>().ok())
+        .ok_or("Cannot move a box")?;
+    // Moments to pin down: the box's start and end, and every point inside.
+    let mut times: Vec<Ns> = vec![b.start, end];
+    times.extend(b.keys.iter().map(|k| k.t.clamp(b.start, end)));
+    times.sort();
+    times.dedup();
+    let rel = |t: Ns| gst::ClockTime::from_nseconds(t - b.start);
+    let curve = |name: &str, mode, value: &dyn Fn(Ns) -> f64| -> Result<(), String> {
+        let cs = gst_controller::InterpolationControlSource::new();
+        cs.set_mode(mode);
+        for &t in &times {
+            cs.set(rel(t), value(t));
+        }
+        // An on/off change happens at its moment, not gradually: pin the
+        // value just before each point too.
+        if mode == gst_controller::InterpolationMode::None {
+            for k in &b.keys {
+                if k.t > b.start && k.t <= end {
+                    cs.set(rel(k.t - 1), value(k.t - 1));
+                }
+            }
+        }
+        if source.set_control_source(&cs, name, "direct-absolute") {
+            Ok(())
+        } else {
+            Err(format!("Cannot move a box ({name})"))
+        }
+    };
+    use gst_controller::InterpolationMode::{Linear, None as Step};
+    curve("posx", Linear, &|t| (b.rect_at(t).x * fw).round())?;
+    curve("posy", Linear, &|t| (b.rect_at(t).y * fh).round())?;
+    curve("width", Linear, &|t| (b.rect_at(t).w * fw).round().max(2.0))?;
+    curve("height", Linear, &|t| {
+        (b.rect_at(t).h * fh).round().max(2.0)
+    })?;
+    curve("alpha", Step, &|t| if b.visible_at(t) { 1.0 } else { 0.0 })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1045,8 +1096,9 @@ mod tests {
             color: 0xffffff,
             start: SECOND,
             end: None,
+            keys: Vec::new(),
         };
-        m.add_box(white).unwrap();
+        m.add_box(white.clone()).unwrap();
         m.add_box(CoverBox {
             w: 0.25,
             h: 0.5,
@@ -1080,5 +1132,69 @@ mod tests {
             assert_eq!(n & 0b11111, 0b11111, "frame {i}: left half covered");
             assert_eq!(n >> 5, (i as u32) >> 5, "frame {i}: right half shows");
         }
+    }
+
+    #[test]
+    fn moving_boxes_glide_and_hide() {
+        use crate::model::{CoverBox, Rect};
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("counter.mp4")).unwrap()); // 4 s
+        m.append(v).unwrap();
+        let mut b = CoverBox {
+            id: 0,
+            x: 0.0,
+            y: 0.0,
+            w: 0.5,
+            h: 1.0,
+            color: 0xffffff,
+            start: 0,
+            end: None,
+            keys: Vec::new(),
+        };
+        // Left half at 0 s, gliding to the right half at 3 s, gone from 3.5 s.
+        b.place_at(
+            0,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 0.5,
+                h: 1.0,
+            },
+        );
+        b.place_at(
+            3 * SECOND,
+            Rect {
+                x: 0.5,
+                y: 0.0,
+                w: 0.5,
+                h: 1.0,
+            },
+        );
+        b.show_from(3 * SECOND + SECOND / 2, false);
+        m.add_box(b).unwrap();
+        e.sync(&m).unwrap();
+        let out = std::env::temp_dir().join(format!("vidcut-moving-{}.mp4", std::process::id()));
+        let export = Export::start(&m, &out).unwrap();
+        let msg = export
+            .pipeline()
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(60),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("export finished in time");
+        assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
+        drop(export);
+        let f = frame_numbers(&out);
+        std::fs::remove_file(&out).ok();
+        // Start: bars 0-4 covered. Halfway (1.5 s): bars 3-6. At 3 s: bars 5-9.
+        assert_eq!(f[2] & 0b11111, 0b11111, "{:010b}", f[2]);
+        assert_eq!((f[45] >> 3) & 0b1111, 0b1111, "{:010b}", f[45]);
+        assert_eq!(f[91] >> 5, 0b11111, "{:010b}", f[91]);
+        // Hidden: the picture shows again.
+        assert_eq!(f[110], 110);
     }
 }
