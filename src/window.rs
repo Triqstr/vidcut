@@ -14,8 +14,11 @@ use crate::model::{EditResult, MAX_SPEED, MIN_SPEED, Model, Ns, SECOND, format_t
 use crate::timeline_view::{self as tv, Hit, ViewState};
 use crate::volume;
 
+#[path = "window_boxes.rs"]
+mod boxes;
 #[path = "window_files.rs"]
 mod files;
+pub(crate) use boxes::BoxDrag;
 
 const CSS: &str = "
 .preview { background-color: black; }
@@ -41,6 +44,8 @@ struct Inner {
     play_button: gtk::Button,
     time_label: gtk::Label,
     area: gtk::DrawingArea,
+    /// Cover boxes drawn over the video preview.
+    box_area: gtk::DrawingArea,
     scroller: gtk::ScrolledWindow,
     status: gtk::Label,
     playing: Cell<bool>,
@@ -118,6 +123,10 @@ pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("back-small", &["<Shift>Left"], |w| w.step(-0.04)),
     ("forward-small", &["<Shift>Right"], |w| w.step(0.04)),
     ("clear", &["Escape"], |w| w.clear_selection()),
+    ("add-box", &["b"], |w| w.add_box()),
+    ("box-colour", &[], |w| w.box_colour()),
+    ("box-time", &[], |w| w.box_time()),
+    ("delete-box", &[], |w| w.delete_box()),
     ("help", &["F1"], |w| {
         crate::help::show(w.inner.window.upcast_ref(), 0)
     }),
@@ -301,7 +310,15 @@ impl VidCutWindow {
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
         content.set_margin_bottom(4);
-        content.append(&picture);
+        // Cover boxes are outlined on a layer over the picture.
+        let box_area = gtk::DrawingArea::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        let preview = gtk::Overlay::new();
+        preview.set_child(Some(&picture));
+        preview.add_overlay(&box_area);
+        content.append(&preview);
         // On a narrow screen the toolbar scrolls sideways instead of
         // making the window wider than the screen.
         let bar_scroll = gtk::ScrolledWindow::builder()
@@ -334,6 +351,7 @@ impl VidCutWindow {
                 play_button,
                 time_label,
                 area,
+                box_area,
                 scroller,
                 status,
                 playing: Cell::new(false),
@@ -352,6 +370,7 @@ impl VidCutWindow {
         };
         this.connect_actions();
         this.connect_timeline();
+        this.connect_boxes();
         this.connect_misc();
         this.update_actions();
         this
@@ -1053,6 +1072,10 @@ impl VidCutWindow {
     }
 
     fn delete(&self) {
+        if self.inner.view.borrow().selection.is_empty() && self.selected_box().is_some() {
+            self.delete_box();
+            return;
+        }
         let gap = self.inner.view.borrow().gap;
         if let Some((lane, a, _)) = gap {
             self.run_edit("Empty space closed.", |m, _| m.close_gap(lane, a));
@@ -1415,6 +1438,11 @@ impl VidCutWindow {
         enable("ungroup", linked);
         enable("group-clips", model.can_group(&view.selection));
         enable("ungroup-clips", model.in_group(&view.selection));
+        let box_sel = view.box_sel.is_some_and(|id| model.cover_box(id).is_some());
+        enable("add-box", has);
+        enable("box-colour", box_sel);
+        enable("box-time", box_sel);
+        enable("delete-box", box_sel);
         let sound = view.selection.iter().any(|&id| model.has_sound(id));
         enable("volume-ref", sound);
         enable("volume", sound);
@@ -1427,7 +1455,7 @@ impl VidCutWindow {
                     .iter()
                     .any(|&id| Some(id) != reference && model.has_sound(id)),
         );
-        enable("delete", selected || view.gap.is_some());
+        enable("delete", selected || view.gap.is_some() || box_sel);
         enable("ripple", selected);
         enable(
             "speed",
@@ -1462,6 +1490,8 @@ impl VidCutWindow {
                 return;
             }
             Hit::Clip(id) => {
+                self.inner.view.borrow_mut().box_sel = None;
+                self.inner.box_area.queue_draw();
                 let ids = if alt {
                     vec![id]
                 } else {
@@ -1629,6 +1659,8 @@ impl VidCutWindow {
 
     fn show_time(&self) {
         let inner = &self.inner;
+        // Boxes shown on the picture depend on where the red line is.
+        inner.box_area.queue_draw();
         let pos = inner.view.borrow().playhead;
         let dur = inner.model.borrow().duration();
         inner
@@ -1779,6 +1811,12 @@ fn menu_button() -> gtk::MenuButton {
     let menu = gio::Menu::new();
     menu.append_section(Some("Groups"), &groups);
     menu.append_section(Some("Sound"), &sound);
+    let boxes = gio::Menu::new();
+    boxes.append_item(&item("Add cover box", "vc.add-box", "b"));
+    boxes.append(Some("Box colour…"), Some("vc.box-colour"));
+    boxes.append(Some("Show box during marked range"), Some("vc.box-time"));
+    boxes.append_item(&item("Delete box", "vc.delete-box", "Delete"));
+    menu.append_section(Some("Cover boxes"), &boxes);
     let popover = gtk::PopoverMenu::from_model(Some(&menu));
     gtk::MenuButton::builder()
         .label("Menu")

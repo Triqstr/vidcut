@@ -40,6 +40,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Level out volume: select the clip that sounds right, then | Menu ▸ Use as volume reference | |
 | …select the clips to change (Ctrl+click for more), then | Menu ▸ Match volume to reference | |
 | Set the volume of the selected clips by hand, or mute them | Menu ▸ Volume… | V |
+| Cover part of the picture with a coloured box (drag to move, drag the corner to resize; as many as you like) | Menu ▸ Add cover box | B |
 | How-tos for every feature | Help | F1 |
 | Clear selection and marks | | Esc |
 
@@ -59,7 +60,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.7.1_amd64.deb
+    sudo apt install ./vidcut_0.8.0_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 

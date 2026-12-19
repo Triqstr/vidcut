@@ -199,6 +199,27 @@ VidCut ignores pauses and silence when measuring, and won't raise a clip so far 
 Select clips and choose <b>Menu ▸ Volume…</b> (or press V). Drag the slider, tick <b>Mute</b> for no sound, or click <b>Normal</b> to reset.",
     },
     Topic {
+        title: "Cover boxes",
+        actions: &["add-box", "box-colour", "box-time", "delete-box"],
+        body: "Cover boxes hide part of the picture, for example a name, a number plate or a screen you don't want shown. You can have as many as you like.
+
+<b>Add a box</b>
+1. To show it only for part of the video, first mark that part with I and O. With nothing marked, the box shows for the whole video.
+2. Choose <b>Menu ▸ Add cover box</b> (or press B). A black box appears in the middle of the picture.
+
+<b>Move and resize it</b>
+• Drag the box on the picture to move it.
+• Drag its bottom-right corner (the small white square) to make it any size.
+• Click a box to select it; it gets a solid outline.
+
+<b>Change it</b>
+• <b>Menu ▸ Box colour…</b> picks its colour.
+• <b>Menu ▸ Show box during marked range</b> changes when it shows: mark the part with I and O first (with nothing marked, it shows for the whole video).
+• Press Delete (or <b>Menu ▸ Delete box</b>) to remove the selected box.
+
+A box only appears on the picture while the red line is inside its time. Boxes are saved with the project and are in the exported video. Undo works on them too.",
+    },
+    Topic {
         title: "Undo and redo",
         actions: &["undo", "redo"],
         body: "Every edit can be undone.

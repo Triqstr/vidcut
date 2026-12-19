@@ -37,6 +37,9 @@ pub struct ViewState {
     pub peaks: HashMap<usize, Rc<Waveform>>,
     /// Clip whose loudness other clips are matched to.
     pub volume_ref: Option<u64>,
+    /// Cover box selected on the picture, and one being dragged.
+    pub box_sel: Option<u64>,
+    pub box_drag: Option<crate::window::BoxDrag>,
     /// A picture whose right edge is being dragged: (clip id, new length).
     pub resize: Option<(u64, Ns)>,
     /// Clips being dragged along the timeline: (clip ids, how far so far).
@@ -56,6 +59,8 @@ impl Default for ViewState {
             mark_out: None,
             peaks: HashMap::new(),
             volume_ref: None,
+            box_sel: None,
+            box_drag: None,
             resize: None,
             moving: None,
         }

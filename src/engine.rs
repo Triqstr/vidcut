@@ -6,7 +6,7 @@ use std::path::Path;
 
 use ges::prelude::*;
 
-use crate::model::{IMAGE_SOURCE_LEN, Lane, Model, Ns, Source, VideoFormat};
+use crate::model::{CoverBox, IMAGE_SOURCE_LEN, Lane, Model, Ns, Source, VideoFormat};
 use crate::volume::{BLOCKS_PER_SECOND, Waveform};
 
 pub struct Engine {
@@ -17,6 +17,10 @@ pub struct Engine {
     format: Option<VideoFormat>,
     /// The GES clip made for each model clip, and what it was made from.
     placed: HashMap<u64, (Placed, ges::Clip)>,
+    /// Cover boxes: one layer each, above the video, and what they show.
+    box_layers: Vec<ges::Layer>,
+    box_clips: Vec<(ges::Layer, ges::Clip)>,
+    boxes_shown: Option<(Vec<CoverBox>, Ns, Option<VideoFormat>)>,
 }
 
 /// Everything about a model clip except where it starts. While these stay
@@ -61,7 +65,15 @@ impl Engine {
             assets: HashMap::new(),
             format: None,
             placed: HashMap::new(),
+            box_layers: Vec::new(),
+            box_clips: Vec::new(),
+            boxes_shown: None,
         }
+    }
+
+    /// Picture size of the edit, once there is something to show.
+    pub fn format(&self) -> Option<VideoFormat> {
+        self.format
     }
 
     pub fn timeline(&self) -> &ges::Timeline {
@@ -121,7 +133,7 @@ impl Engine {
     /// Updates the GES timeline so it matches `model`. Clips that only moved
     /// are moved; changed clips are rebuilt.
     pub fn sync(&mut self, model: &Model) -> Result<(), String> {
-        let result = self.update(model);
+        let result = self.update(model).and_then(|_| self.update_boxes(model));
         self.timeline.commit_sync();
         result
     }
@@ -183,6 +195,65 @@ impl Engine {
             }
             let ges_clip = self.place(model, clip)?;
             self.placed.insert(clip.id, (Placed::of(clip), ges_clip));
+        }
+        Ok(())
+    }
+
+    /// Draws the cover boxes: a solid-colour picture for each, on its own
+    /// layer above the video (boxes may overlap each other).
+    fn update_boxes(&mut self, model: &Model) -> Result<(), String> {
+        let duration = model.duration();
+        let shown = Some((model.boxes().to_vec(), duration, self.format));
+        if shown == self.boxes_shown {
+            return Ok(());
+        }
+        self.boxes_shown = shown;
+        for (layer, clip) in self.box_clips.drain(..) {
+            let _ = layer.remove_clip(&clip);
+        }
+        let Some(f) = self.format else {
+            return Ok(());
+        };
+        let (fw, fh) = ((f.width.max(2) & !1) as f64, (f.height.max(2) & !1) as f64);
+        let asset = ges::Asset::request::<ges::TestClip>(None).map_err(|e| e.to_string())?;
+        for (i, b) in model.boxes().iter().enumerate() {
+            let end = b.end_in(duration);
+            if end <= b.start {
+                continue;
+            }
+            if self.box_layers.len() <= i {
+                // Above every other layer: priority 0 is on top.
+                let layer = self.timeline.append_layer();
+                let _ = self.timeline.move_layer(&layer, 0);
+                self.box_layers.push(layer);
+            }
+            let layer = self.box_layers[i].clone();
+            let clip = layer
+                .add_asset_full(
+                    &asset,
+                    Some(gst::ClockTime::from_nseconds(b.start)),
+                    Some(gst::ClockTime::ZERO),
+                    Some(gst::ClockTime::from_nseconds(end - b.start)),
+                    ges::TrackType::VIDEO,
+                )
+                .map_err(|e| format!("Cannot draw a box: {e}"))?;
+            let test = clip
+                .downcast_ref::<ges::TestClip>()
+                .ok_or("Cannot draw a box")?;
+            test.set_vpattern(ges::VideoTestPattern::SolidColor);
+            clip.set_child_property("foreground-color", (0xff00_0000u32 | b.color).to_value())
+                .map_err(|e| format!("Cannot colour a box: {e}"))?;
+            let px = |v: f64, full: f64| (v * full).round() as i32;
+            for (name, value) in [
+                ("posx", px(b.x, fw)),
+                ("posy", px(b.y, fh)),
+                ("width", px(b.w, fw).max(2)),
+                ("height", px(b.h, fh).max(2)),
+            ] {
+                clip.set_child_property(name, value.to_value())
+                    .map_err(|e| format!("Cannot place a box: {e}"))?;
+            }
+            self.box_clips.push((layer, clip));
         }
         Ok(())
     }
@@ -953,5 +1024,61 @@ mod tests {
             "{:?}",
             &after.rms[170..240]
         );
+    }
+
+    #[test]
+    fn cover_boxes_hide_part_of_the_picture() {
+        use crate::model::CoverBox;
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("counter.mp4")).unwrap()); // 4 s, 160x96
+        m.append(v).unwrap();
+        // White box over the left half from 1 s; a black one on top of its
+        // top-left corner, for the whole video.
+        let white = CoverBox {
+            id: 0,
+            x: 0.0,
+            y: 0.0,
+            w: 0.5,
+            h: 1.0,
+            color: 0xffffff,
+            start: SECOND,
+            end: None,
+        };
+        m.add_box(white).unwrap();
+        m.add_box(CoverBox {
+            w: 0.25,
+            h: 0.5,
+            color: 0x000000,
+            start: 0,
+            ..white
+        })
+        .unwrap();
+        e.sync(&m).unwrap();
+        let out = std::env::temp_dir().join(format!("vidcut-boxes-{}.mp4", std::process::id()));
+        let export = Export::start(&m, &out).unwrap();
+        let msg = export
+            .pipeline()
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(60),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("export finished in time");
+        assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
+        drop(export);
+        let frames = frame_numbers(&out);
+        std::fs::remove_file(&out).ok();
+        assert_eq!(frames.len(), 120);
+        // frame_numbers reads 10 bars across the middle row: bars 0-4 are
+        // the left half. Before 1 s the picture shows; after, the left half
+        // is white (all five low bits set), the right half still counts.
+        assert_eq!(frames[10], 10);
+        for (i, &n) in frames.iter().enumerate().skip(31) {
+            assert_eq!(n & 0b11111, 0b11111, "frame {i}: left half covered");
+            assert_eq!(n >> 5, (i as u32) >> 5, "frame {i}: right half shows");
+        }
     }
 }

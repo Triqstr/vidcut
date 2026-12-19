@@ -141,6 +141,47 @@ impl Clip {
 struct State {
     clips: Vec<Clip>,
     next_id: u64,
+    boxes: Vec<CoverBox>,
+}
+
+/// A coloured box drawn over the video, to hide part of the picture.
+/// Position and size are fractions of the picture (0 to 1), so they fit any
+/// video size.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CoverBox {
+    pub id: u64,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// 0xRRGGBB.
+    pub color: u32,
+    /// When it shows; `end: None` means to the end of the video.
+    pub start: Ns,
+    pub end: Option<Ns>,
+}
+
+/// Smallest box: 2% of the picture each way.
+pub const MIN_BOX: f64 = 0.02;
+
+impl CoverBox {
+    /// Keeps the box inside the picture and at least `MIN_BOX` big.
+    pub fn clamped(mut self) -> Self {
+        self.w = self.w.clamp(MIN_BOX, 1.0);
+        self.h = self.h.clamp(MIN_BOX, 1.0);
+        self.x = self.x.clamp(0.0, 1.0 - self.w);
+        self.y = self.y.clamp(0.0, 1.0 - self.h);
+        self
+    }
+
+    /// Where the box ends on a timeline `duration` long.
+    pub fn end_in(&self, duration: Ns) -> Ns {
+        self.end.unwrap_or(duration).min(duration)
+    }
+
+    pub fn shows_at(&self, t: Ns, duration: Ns) -> bool {
+        t >= self.start && t < self.end_in(duration).max(self.start + 1)
+    }
 }
 
 impl State {
@@ -490,6 +531,50 @@ impl Model {
         })
     }
 
+    pub fn boxes(&self) -> &[CoverBox] {
+        &self.state.boxes
+    }
+
+    pub fn cover_box(&self, id: u64) -> Option<&CoverBox> {
+        self.state.boxes.iter().find(|b| b.id == id)
+    }
+
+    /// Adds a cover box (its `id` is ignored) and returns its id.
+    pub fn add_box(&mut self, b: CoverBox) -> EditResult<u64> {
+        self.edit(|s| {
+            let id = s.new_id();
+            s.boxes.push(CoverBox { id, ..b.clamped() });
+            Ok(id)
+        })
+    }
+
+    /// Replaces a cover box with a changed copy.
+    pub fn update_box(&mut self, b: CoverBox) -> EditResult<()> {
+        if self.cover_box(b.id) == Some(&b.clamped()) {
+            return Err("The box did not change.".into());
+        }
+        self.edit(|s| {
+            let old = s
+                .boxes
+                .iter_mut()
+                .find(|o| o.id == b.id)
+                .ok_or("That box is gone.")?;
+            *old = b.clamped();
+            Ok(())
+        })
+    }
+
+    pub fn delete_box(&mut self, id: u64) -> EditResult<()> {
+        self.edit(|s| {
+            let before = s.boxes.len();
+            s.boxes.retain(|b| b.id != id);
+            if s.boxes.len() == before {
+                return Err("Select a box first.".into());
+            }
+            Ok(())
+        })
+    }
+
     /// Moves clips along the timeline by `delta` nanoseconds (negative = left).
     /// They keep their tracks; a linked video's sound moves with it.
     pub fn move_clips(&mut self, ids: &[u64], delta: i64) -> EditResult<()> {
@@ -650,6 +735,8 @@ pub struct ProjectFile {
     /// The files used, in order; clips refer to them by position.
     pub sources: Vec<PathBuf>,
     pub clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boxes: Vec<CoverBox>,
 }
 
 pub const PROJECT_FORMAT: &str = "vidcut-project";
@@ -663,6 +750,7 @@ impl Model {
             version: PROJECT_VERSION,
             sources: self.sources.iter().map(|s| s.path.clone()).collect(),
             clips: self.state.clips.clone(),
+            boxes: self.state.boxes.clone(),
         }
     }
 
@@ -699,8 +787,18 @@ impl Model {
                 c.linked = false;
             }
         }
-        let next_id = clips.iter().map(|c| c.id).max().unwrap_or(0);
-        let mut state = State { clips, next_id };
+        let boxes: Vec<CoverBox> = file.boxes.iter().map(|b| b.clamped()).collect();
+        let next_id = clips
+            .iter()
+            .map(|c| c.id)
+            .chain(boxes.iter().map(|b| b.id))
+            .max()
+            .unwrap_or(0);
+        let mut state = State {
+            clips,
+            next_id,
+            boxes,
+        };
         if !state.is_valid() {
             return Err("The project has clips on top of each other.".into());
         }
@@ -1202,6 +1300,45 @@ mod tests {
         let back: ProjectFile = serde_json::from_str(&json).unwrap();
         let m2 = Model::from_file(&back, m.sources.clone()).unwrap();
         assert_eq!(m2.with_groups(&[left]).len(), 2);
+    }
+
+    #[test]
+    fn cover_boxes() {
+        let (mut m, _) = one_video();
+        let b = CoverBox {
+            id: 0,
+            x: 0.9,
+            y: -0.5,
+            w: 0.3,
+            h: 0.001,
+            color: 0x112233,
+            start: 2 * S,
+            end: None,
+        };
+        let id = m.add_box(b).unwrap();
+        let got = *m.cover_box(id).unwrap();
+        // Kept inside the picture and not too small.
+        assert!((got.x - 0.7).abs() < 1e-9 && got.y == 0.0 && got.h == MIN_BOX);
+        assert!(got.shows_at(9 * S, m.duration()) && !got.shows_at(S, m.duration()));
+        m.update_box(CoverBox {
+            color: 0xff0000,
+            ..got
+        })
+        .unwrap();
+        assert_eq!(m.cover_box(id).unwrap().color, 0xff0000);
+        // Saved and opened again.
+        let json = serde_json::to_string(&m.to_file()).unwrap();
+        let back: ProjectFile = serde_json::from_str(&json).unwrap();
+        let mut m2 = Model::from_file(&back, m.sources.clone()).unwrap();
+        assert_eq!(m2.boxes(), m.boxes());
+        // New ids don't clash with the box.
+        let new = m2.split(&[], 4 * S).unwrap();
+        assert!(!new.contains(&id));
+        // Undo brings back a deleted box.
+        m.delete_box(id).unwrap();
+        assert!(m.boxes().is_empty());
+        m.undo();
+        assert_eq!(m.boxes().len(), 1);
     }
 
     #[test]
