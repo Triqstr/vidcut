@@ -6,7 +6,7 @@ use std::path::Path;
 
 use ges::prelude::*;
 
-use crate::model::{Lane, Model, Ns, Source, VideoFormat};
+use crate::model::{IMAGE_SOURCE_LEN, Lane, Model, Ns, Source, VideoFormat};
 
 pub struct Engine {
     timeline: ges::Timeline,
@@ -46,9 +46,7 @@ impl Engine {
             .to_string();
         let asset = ges::UriClipAsset::request_sync(&uri)
             .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-        if asset.is_image() {
-            return Err(format!("{} is a still image, not a video.", path.display()));
-        }
+        let image = asset.is_image();
         let formats = asset.supported_formats();
         let video = asset.info().video_streams().first().map(|v| {
             let rate = v.framerate();
@@ -68,11 +66,16 @@ impl Engine {
             video,
             has_video: formats.contains(ges::TrackType::VIDEO),
             has_audio: formats.contains(ges::TrackType::AUDIO),
-            duration: asset
-                .duration()
-                .map(|d| d.nseconds())
-                .filter(|&d| d > 0)
-                .ok_or_else(|| format!("{} has no length.", path.display()))?,
+            duration: if image {
+                IMAGE_SOURCE_LEN
+            } else {
+                asset
+                    .duration()
+                    .map(|d| d.nseconds())
+                    .filter(|&d| d > 0)
+                    .ok_or_else(|| format!("{} has no length.", path.display()))?
+            },
+            image,
             path,
             uri: uri.clone(),
         };
@@ -112,7 +115,12 @@ impl Engine {
                 .add_asset_full(
                     &asset,
                     Some(gst::ClockTime::from_nseconds(clip.start)),
-                    Some(gst::ClockTime::from_nseconds(clip.inpoint)),
+                    // A picture always starts at its (only) frame.
+                    Some(gst::ClockTime::from_nseconds(if source.image {
+                        0
+                    } else {
+                        clip.inpoint
+                    })),
                     Some(gst::ClockTime::from_nseconds(clip.duration)),
                     tracks,
                 )
@@ -124,12 +132,29 @@ impl Engine {
 
     /// The finished video uses the size and frame rate of the first video clip.
     fn set_video_format(&mut self, model: &Model) {
-        let format = model
+        let is_movie = |s: &&Source| s.video.is_some() && !s.image;
+        let first_movie = model
             .clips()
             .iter()
             .filter(|c| c.lane == Lane::Video)
-            .find_map(|c| model.sources[c.source].video)
-            .or_else(|| model.sources.iter().find_map(|s| s.video));
+            .map(|c| &model.sources[c.source])
+            .find(is_movie)
+            .or_else(|| model.sources.iter().find(is_movie))
+            .and_then(|s| s.video);
+        // Only pictures: use the first one's shape, no bigger than 1920x1080, 30 frames a second.
+        let format = first_movie.or_else(|| {
+            model.sources.iter().find_map(|s| s.video).map(|f| {
+                let scale = (1920.0 / f.width.max(1) as f64)
+                    .min(1080.0 / f.height.max(1) as f64)
+                    .min(1.0);
+                VideoFormat {
+                    width: (f.width as f64 * scale).round() as u32,
+                    height: (f.height as f64 * scale).round() as u32,
+                    fps_n: 30,
+                    fps_d: 1,
+                }
+            })
+        });
         if format == self.format {
             return;
         }
@@ -390,9 +415,13 @@ mod tests {
     use crate::model::SECOND;
     use std::path::PathBuf;
 
-    fn init() {
+    /// GES must not be used by two tests at once, so each test holds this lock.
+    fn init() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         gst::init().unwrap();
         ges::init().unwrap();
+        guard
     }
 
     fn media(name: &str) -> PathBuf {
@@ -433,7 +462,7 @@ mod tests {
 
     #[test]
     fn probes_mp4_and_mp3() {
-        init();
+        let _ges = init();
         let mut e = Engine::new();
         let v = e.probe(&media("sample.mp4")).unwrap();
         assert!(v.has_video && v.has_audio);
@@ -445,7 +474,7 @@ mod tests {
 
     #[test]
     fn rejects_non_media_and_missing_files() {
-        init();
+        let _ges = init();
         let mut e = Engine::new();
         assert!(e.probe(Path::new(file!())).is_err());
         assert!(e.probe(&media("does-not-exist.mp4")).is_err());
@@ -453,7 +482,7 @@ mod tests {
 
     #[test]
     fn timeline_follows_the_model() {
-        init();
+        let _ges = init();
         let mut e = Engine::new();
         let mut m = Model::new();
         let v = m.add_source(e.probe(&media("sample.mp4")).unwrap());
@@ -490,7 +519,7 @@ mod tests {
 
     #[test]
     fn waveform_of_mp3_and_mp4() {
-        init();
+        let _ges = init();
         let uri = |n| {
             gst::glib::filename_to_uri(media(n), None)
                 .unwrap()
@@ -516,7 +545,7 @@ mod tests {
 
     #[test]
     fn exports_an_mp4() {
-        init();
+        let _ges = init();
         let mut e = Engine::new();
         let mut m = Model::new();
         let v = m.add_source(e.probe(&media("sample.mp4")).unwrap());
@@ -551,9 +580,83 @@ mod tests {
 
     #[test]
     fn export_of_empty_project_is_refused() {
-        init();
+        let _ges = init();
         let out = std::env::temp_dir().join("vidcut-never.mp4");
         assert!(Export::start(&Model::new(), &out).is_err());
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn probes_pictures() {
+        let _ges = init();
+        let mut e = Engine::new();
+        for (name, w, h) in [
+            ("tall.png", 200, 300),
+            ("wide.jpg", 320, 180),
+            ("small.webp", 160, 120),
+        ] {
+            let p = e.probe(&media(name)).unwrap();
+            assert!(p.image && p.has_video && !p.has_audio, "{name}");
+            let f = p.video.unwrap();
+            assert_eq!((f.width, f.height), (w, h), "{name}");
+        }
+        assert!(!e.probe(&media("sample.mp4")).unwrap().image);
+    }
+
+    fn export_to_temp(m: &Model, tag: &str) -> Source {
+        let out = std::env::temp_dir().join(format!("vidcut-{tag}-{}.mp4", std::process::id()));
+        let export = Export::start(m, &out).unwrap();
+        let bus = export.pipeline().bus().unwrap();
+        let msg = bus
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(60),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("export finished in time");
+        if let gst::MessageView::Error(err) = msg.view() {
+            panic!("export failed: {} {:?}", err.error(), err.debug());
+        }
+        drop(export);
+        let written = Engine::new().probe(&out).unwrap();
+        if std::env::var_os("VIDCUT_KEEP_EXPORTS").is_none() {
+            std::fs::remove_file(&out).ok();
+        }
+        written
+    }
+
+    #[test]
+    fn exports_pictures_with_video() {
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let png = m.add_source(e.probe(&media("tall.png")).unwrap());
+        let v = m.add_source(e.probe(&media("sample.mp4")).unwrap());
+        let webp = m.add_source(e.probe(&media("small.webp")).unwrap());
+        let pic = m.append(png).unwrap();
+        m.append(v).unwrap();
+        m.append(webp).unwrap();
+        m.set_image_length(pic, SECOND).unwrap(); // 1 + 2 + 5 s
+        let written = export_to_temp(&m, "pictures");
+        assert!(near(written.duration, 8 * SECOND), "{}", written.duration);
+        let f = written.video.unwrap();
+        assert_eq!(
+            (f.width, f.height),
+            (160, 120),
+            "size of the video, not the pictures"
+        );
+    }
+
+    #[test]
+    fn exports_pictures_only() {
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let jpg = m.add_source(e.probe(&media("wide.jpg")).unwrap());
+        let pic = m.append(jpg).unwrap();
+        m.set_image_length(pic, 2 * SECOND).unwrap();
+        let written = export_to_temp(&m, "jpg");
+        assert!(near(written.duration, 2 * SECOND));
+        let f = written.video.unwrap();
+        assert_eq!((f.width, f.height, f.fps_n), (320, 180, 30));
     }
 }

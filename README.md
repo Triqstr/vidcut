@@ -4,8 +4,9 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 ## What it does
 
-- Import MP4 video and MP3 audio (Import button, Ctrl+I, drag and drop, or `vidcut file.mp4 song.mp3`)
-- Three tracks: **Video**, **Audio** (the video's sound) and **MP3**
+- Import MP4 video, MP3 audio and JPG, PNG or WebP pictures (Import button, Ctrl+I, drag and drop, or `vidcut file.mp4 song.mp3`)
+- Three tracks: **Video** (videos and pictures), **Audio** (the video's sound) and **MP3**
+- Pictures show for 5 seconds; drag a picture's right edge to make it show longer or shorter
 - Preview with play/pause; click or drag on the ruler to move the red line
 - Waveforms on the sound tracks
 
@@ -27,6 +28,10 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Move the red line 1 s / 1 frame | | Left, Right / Shift+Left, Shift+Right |
 | Start / end | | Home / End |
 | Zoom out / fit / in (Ctrl+wheel also zooms) | − ▢ + | - / 0 / + |
+| Move clips along the timeline (snaps to the red line, marks and other clips' edges) | drag them | |
+| Move the selected clips so they start at the red line | To red line | P |
+| Nudge the selected clips one frame / one second | | , and . / Shift+, and Shift+. |
+| Change how long a picture shows | drag its right edge | |
 | Clear selection and marks | | Esc |
 
 ## Saving and exporting
@@ -37,13 +42,15 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
   next to the project file and VidCut finds them there. `vidcut myedit.vidcut`
   also opens a project.
 - **Export MP4…** (Ctrl+E) writes the finished video: H.264 picture and AAC
-  sound, at the size and frame rate of the first video clip.
+  sound, at the size and frame rate of the first video clip (or, with only
+  pictures, the first picture's shape at up to 1920x1080 and 30 frames a second).
+  Pictures that are a different shape get black bars rather than being stretched.
 
 ## Installing on Sparky / Debian
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.1.0_amd64.deb
+    sudo apt install ./vidcut_0.3.0_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 

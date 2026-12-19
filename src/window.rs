@@ -73,6 +73,15 @@ const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("ripple", &["<Shift>Delete", "<Shift>BackSpace"], |w| {
         w.ripple_delete()
     }),
+    ("nudge-left", &["comma"], |w| w.nudge_frames(-1)),
+    ("nudge-right", &["period"], |w| w.nudge_frames(1)),
+    ("nudge-left-big", &["less", "<Shift>comma"], |w| {
+        w.nudge_seconds(-1)
+    }),
+    ("nudge-right-big", &["greater", "<Shift>period"], |w| {
+        w.nudge_seconds(1)
+    }),
+    ("to-playhead", &["p"], |w| w.move_to_playhead()),
     ("mark-in", &["i"], |w| w.mark(true)),
     ("mark-out", &["o"], |w| w.mark(false)),
     ("delete-range", &["x"], |w| w.delete_range()),
@@ -134,7 +143,7 @@ impl VidCutWindow {
         header.pack_start(&text_button(
             "Import…",
             "vc.import",
-            "Add MP4 or MP3 files (Ctrl+I)",
+            "Add MP4 video, MP3 audio or JPG/PNG/WebP pictures (Ctrl+I)",
         ));
         let export_button = text_button(
             "Export MP4…",
@@ -191,6 +200,12 @@ impl VidCutWindow {
                 "Delete + close",
                 "vc.ripple",
                 "Delete the selected clips and close the space they leave (Shift+Delete)",
+            ),
+            (
+                "To red line",
+                "vc.to-playhead",
+                "Move the selected clips so they start at the red line (P). \
+                 You can also drag clips; comma/period nudge one frame, Shift+comma/period one second",
             ),
         ] {
             bar.append(&text_button(label, action, tip));
@@ -387,31 +402,156 @@ impl VidCutWindow {
         });
         inner.area.add_controller(click);
 
-        // Dragging on the ruler scrubs.
+        // Dragging: on the ruler moves the red line, on a picture's right edge
+        // changes its length, on a clip moves it (and the other selected clips).
         let drag = gtk::GestureDrag::new();
         let w = self.weak();
         drag.connect_drag_begin(move |_, x, y| {
-            if let Some(this) = Self::from_weak(&w) {
-                let on_ruler = y < tv::RULER_H;
-                this.inner.scrub_from.set(on_ruler.then_some((x, y)));
+            let Some(this) = Self::from_weak(&w) else {
+                return;
+            };
+            let inner = &this.inner;
+            inner.scrub_from.set(Some((x, y)));
+            let edge = tv::image_edge_at(&inner.model.borrow(), &inner.view.borrow(), x, y);
+            let hit = tv::hit(&inner.model.borrow(), &inner.view.borrow(), x, y);
+            let mut view = inner.view.borrow_mut();
+            if let Some(id) = edge {
+                let len = inner
+                    .model
+                    .borrow()
+                    .clip(id)
+                    .map(|c| c.duration)
+                    .unwrap_or(0);
+                view.resize = Some((id, len));
+            } else if let Hit::Clip(id) = hit {
+                let ids = if view.selection.contains(&id) {
+                    view.selection.clone()
+                } else {
+                    vec![id]
+                };
+                view.moving = Some((ids, 0));
             }
         });
         let w = self.weak();
         drag.connect_drag_update(move |_, dx, _| {
-            if let Some(this) = Self::from_weak(&w)
-                && let Some((x, _)) = this.inner.scrub_from.get()
-            {
+            let Some(this) = Self::from_weak(&w) else {
+                return;
+            };
+            let Some((x, y)) = this.inner.scrub_from.get() else {
+                return;
+            };
+            let (resizing, moving) = {
+                let view = this.inner.view.borrow();
+                (view.resize, view.moving.clone())
+            };
+            if let Some((id, _)) = resizing {
+                let start = this
+                    .inner
+                    .model
+                    .borrow()
+                    .clip(id)
+                    .map(|c| c.start)
+                    .unwrap_or(0);
+                let t = this.inner.view.borrow().t_of(x + dx);
+                // Whole tenths of a second, at least a fifth of a second.
+                let len = (t.saturating_sub(start) + 50_000_000) / 100_000_000 * 100_000_000;
+                let len = len.max(200_000_000);
+                this.inner.view.borrow_mut().resize = Some((id, len));
+                this.set_status(&format!("Picture shows for {}.", format_time(len)));
+                this.inner.area.queue_draw();
+            } else if let Some((ids, _)) = moving {
+                // Ignore tiny wobbles of a plain click.
+                let raw = if dx.abs() < 3.0 {
+                    0
+                } else {
+                    (dx / this.inner.view.borrow().pps * SECOND as f64) as i64
+                };
+                let delta = if raw == 0 {
+                    0
+                } else {
+                    tv::snap_delta(
+                        &this.inner.model.borrow(),
+                        &this.inner.view.borrow(),
+                        &ids,
+                        raw,
+                    )
+                };
+                let first = {
+                    let model = this.inner.model.borrow();
+                    ids.iter()
+                        .filter_map(|&id| model.clip(id))
+                        .map(|c| c.start)
+                        .min()
+                        .unwrap_or(0)
+                };
+                let delta = delta.max(-(first as i64));
+                this.inner.view.borrow_mut().moving = Some((ids, delta));
+                this.set_status(&format!(
+                    "Moving: starts at {}. Let go to drop it there.",
+                    format_time((first as i64 + delta) as Ns)
+                ));
+                this.inner.area.queue_draw();
+            } else if y < tv::RULER_H {
                 let t = this.inner.view.borrow().t_of(x + dx);
                 this.seek(t);
             }
         });
         let w = self.weak();
         drag.connect_drag_end(move |_, _, _| {
-            if let Some(this) = Self::from_weak(&w) {
-                this.inner.scrub_from.set(None);
+            let Some(this) = Self::from_weak(&w) else {
+                return;
+            };
+            this.inner.scrub_from.set(None);
+            let (resized, moved) = {
+                let mut view = this.inner.view.borrow_mut();
+                (view.resize.take(), view.moving.take())
+            };
+            if let Some((id, len)) = resized {
+                let changed = this
+                    .inner
+                    .model
+                    .borrow()
+                    .clip(id)
+                    .is_some_and(|c| c.duration != len);
+                if changed {
+                    this.run_edit(
+                        &format!("Picture now shows for {}.", format_time(len)),
+                        |m, _| m.set_image_length(id, len),
+                    );
+                }
             }
+            if let Some((ids, delta)) = moved
+                && delta != 0
+            {
+                this.run_edit("Moved.", |m, _| m.move_clips(&ids, delta));
+            }
+            this.inner.area.queue_draw();
         });
         inner.area.add_controller(drag);
+
+        // Mouse pointer: sideways arrow on a picture's right edge, a hand over clips.
+        let motion = gtk::EventControllerMotion::new();
+        let w = self.weak();
+        motion.connect_motion(move |_, x, y| {
+            let Some(this) = Self::from_weak(&w) else {
+                return;
+            };
+            let inner = &this.inner;
+            let model = inner.model.borrow();
+            let view = inner.view.borrow();
+            let cursor =
+                if view.resize.is_some() || tv::image_edge_at(&model, &view, x, y).is_some() {
+                    Some("ew-resize")
+                } else if view.moving.as_ref().is_some_and(|(_, d)| *d != 0) {
+                    Some("grabbing")
+                } else if matches!(tv::hit(&model, &view, x, y), Hit::Clip(_)) {
+                    Some("grab")
+                } else {
+                    None
+                };
+            inner.area.set_cursor_from_name(cursor);
+        });
+        inner.area.add_controller(motion);
 
         // Mouse wheel scrolls sideways; Ctrl+wheel zooms.
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
@@ -500,12 +640,20 @@ impl VidCutWindow {
 
     fn choose_files(&self) {
         let media = gtk::FileFilter::new();
-        media.set_name(Some("Video and audio (MP4, MP3)"));
-        for pattern in ["*.mp4", "*.MP4", "*.mp3", "*.MP3"] {
-            media.add_pattern(pattern);
+        media.set_name(Some("Video, audio and pictures (MP4, MP3, JPG, PNG, WebP)"));
+        for ext in ["mp4", "mp3", "jpg", "jpeg", "png", "webp"] {
+            media.add_pattern(&format!("*.{ext}"));
+            media.add_pattern(&format!("*.{}", ext.to_uppercase()));
         }
-        media.add_mime_type("video/mp4");
-        media.add_mime_type("audio/mpeg");
+        for mime in [
+            "video/mp4",
+            "audio/mpeg",
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+        ] {
+            media.add_mime_type(mime);
+        }
         let all = gtk::FileFilter::new();
         all.set_name(Some("All files"));
         all.add_pattern("*");
@@ -514,7 +662,7 @@ impl VidCutWindow {
         filters.append(&all);
 
         let dialog = gtk::FileDialog::builder()
-            .title("Import video or audio")
+            .title("Import video, audio or pictures")
             .filters(&filters)
             .default_filter(&media)
             .modal(true)
@@ -540,33 +688,43 @@ impl VidCutWindow {
     /// Adds files at the end of their tracks.
     pub fn import_files(&self, paths: &[PathBuf]) {
         let mut errors = Vec::new();
-        let mut added = 0;
+        let (mut added, mut pictures) = (0, 0);
         for path in paths {
             match self.import_one(path) {
-                Ok(()) => added += 1,
+                Ok(image) => {
+                    added += 1;
+                    pictures += image as usize;
+                }
                 Err(msg) => errors.push(msg),
             }
         }
         if added > 0 {
             self.after_edit();
             self.zoom_fit();
-            self.set_status(&format!("Imported {added} file(s). {HINT}"));
+            if pictures > 0 {
+                self.set_status(&format!(
+                    "Imported {added} file(s). Pictures show for 5 seconds: drag a picture's right edge to change that."
+                ));
+            } else {
+                self.set_status(&format!("Imported {added} file(s). {HINT}"));
+            }
         }
         if !errors.is_empty() {
             self.show_error("Could not import file", &errors.join("\n"));
         }
     }
 
-    fn import_one(&self, path: &Path) -> Result<(), String> {
+    /// Returns whether the file was a picture.
+    fn import_one(&self, path: &Path) -> Result<bool, String> {
         let inner = &self.inner;
         let source = inner.engine.borrow_mut().probe(path)?;
-        let (uri, has_audio) = (source.uri.clone(), source.has_audio);
+        let (uri, has_audio, image) = (source.uri.clone(), source.has_audio, source.image);
         let index = inner.model.borrow_mut().add_source(source);
         inner.model.borrow_mut().append(index)?;
         if has_audio && !inner.view.borrow().peaks.contains_key(&index) {
             self.load_waveform(index, uri);
         }
-        Ok(())
+        Ok(image)
     }
 
     /// Reads the sound in the background and draws it when ready.
@@ -623,7 +781,9 @@ impl VidCutWindow {
 
     fn split(&self) {
         let ids = self.selection();
-        self.run_edit("Cut at the red line.", |m, v| {
+        self.run_edit(
+            "Cut. To remove a section: cut at both ends, click the piece between, press Delete + close.",
+            |m, v| {
             m.split(&ids, v.playhead).map(|_| ())
         });
     }
@@ -647,6 +807,63 @@ impl VidCutWindow {
             "Deleted. Click the empty space and press Delete to close it up.",
             |m, _| m.delete(&ids),
         );
+    }
+
+    /// Length of one video frame (from the first video; 1/30 s without one).
+    fn frame_ns(&self) -> Ns {
+        let model = self.inner.model.borrow();
+        model
+            .sources
+            .iter()
+            .filter(|s| !s.image)
+            .find_map(|s| s.video)
+            .filter(|f| f.fps_n > 0)
+            .map(|f| SECOND * f.fps_d as Ns / f.fps_n as Ns)
+            .unwrap_or(SECOND / 30)
+    }
+
+    fn nudge_frames(&self, frames: i64) {
+        let delta = frames * self.frame_ns() as i64;
+        self.nudge(delta);
+    }
+
+    fn nudge_seconds(&self, seconds: i64) {
+        self.nudge(seconds * SECOND as i64);
+    }
+
+    fn nudge(&self, delta: i64) {
+        let ids = self.selection();
+        if self.run_edit("Moved.", |m, _| m.move_clips(&ids, delta)) {
+            self.show_selected_start();
+        }
+    }
+
+    fn move_to_playhead(&self) {
+        let ids = self.selection();
+        if self.run_edit("Moved to the red line.", |m, v| {
+            m.move_clips_to(&ids, v.playhead)
+        }) {
+            self.show_selected_start();
+        }
+    }
+
+    /// Says where the selected clips now start.
+    fn show_selected_start(&self) {
+        let start = {
+            let model = self.inner.model.borrow();
+            let view = self.inner.view.borrow();
+            view.selection
+                .iter()
+                .filter_map(|&id| model.clip(id))
+                .map(|c| c.start)
+                .min()
+        };
+        if let Some(t) = start {
+            self.set_status(&format!(
+                "Moved: now starts at {}. Comma/period nudge one frame, Shift for one second.",
+                format_time(t)
+            ));
+        }
     }
 
     fn ripple_delete(&self) {
@@ -806,6 +1023,15 @@ impl VidCutWindow {
         enable("ungroup", linked);
         enable("delete", selected || view.gap.is_some());
         enable("ripple", selected);
+        for name in [
+            "to-playhead",
+            "nudge-left",
+            "nudge-right",
+            "nudge-left-big",
+            "nudge-right-big",
+        ] {
+            enable(name, selected);
+        }
         enable("delete-range", view.marked_range().is_some());
         enable("undo", model.can_undo());
         enable("redo", model.can_redo());

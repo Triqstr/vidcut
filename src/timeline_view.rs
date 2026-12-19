@@ -35,6 +35,10 @@ pub struct ViewState {
     pub mark_out: Option<Ns>,
     /// Waveform peaks per source index.
     pub peaks: HashMap<usize, Rc<Vec<f32>>>,
+    /// A picture whose right edge is being dragged: (clip id, new length).
+    pub resize: Option<(u64, Ns)>,
+    /// Clips being dragged along the timeline: (clip ids, how far so far).
+    pub moving: Option<(Vec<u64>, i64)>,
 }
 
 impl Default for ViewState {
@@ -49,6 +53,8 @@ impl Default for ViewState {
             mark_in: None,
             mark_out: None,
             peaks: HashMap::new(),
+            resize: None,
+            moving: None,
         }
     }
 }
@@ -105,6 +111,56 @@ pub enum Hit {
 }
 
 /// What is at content position (x, y).
+/// The picture clip whose right edge is under (x, y), if any. Dragging that
+/// edge changes how long the picture shows.
+pub fn image_edge_at(model: &Model, view: &ViewState, x: f64, y: f64) -> Option<u64> {
+    if lane_at(y) != Some(Lane::Video) || x < view.scroll_x + LABEL_W {
+        return None;
+    }
+    model
+        .clips()
+        .iter()
+        .filter(|c| c.lane == Lane::Video && model.sources[c.source].image)
+        .find(|c| (view.x_of(c.end()) - x).abs() <= EDGE_GRAB)
+        .map(|c| c.id)
+}
+
+const EDGE_GRAB: f64 = 7.0;
+/// How close (in pixels) a dragged clip must come to something to snap to it.
+const SNAP_PX: f64 = 8.0;
+
+/// Adjusts a drag of `ids` by `delta` so their edges snap to the start of
+/// the timeline, the red line, the marks or the edges of other clips when close.
+pub fn snap_delta(model: &Model, view: &ViewState, ids: &[u64], delta: i64) -> i64 {
+    let moving: Vec<&Clip> = model
+        .clips()
+        .iter()
+        .filter(|c| ids.contains(&c.id))
+        .collect();
+    let mut targets: Vec<Ns> = vec![0, view.playhead];
+    targets.extend(view.mark_in);
+    targets.extend(view.mark_out);
+    for c in model.clips().iter().filter(|c| !ids.contains(&c.id)) {
+        targets.push(c.start);
+        targets.push(c.end());
+    }
+    let reach = SNAP_PX / view.pps * SECOND as f64;
+    let mut best: Option<(f64, i64)> = None;
+    for c in &moving {
+        for edge in [c.start, c.end()] {
+            let moved = edge as i64 + delta;
+            for &t in &targets {
+                let off = t as i64 - moved;
+                let dist = (off as f64).abs();
+                if dist <= reach && best.is_none_or(|(d, _)| dist < d) {
+                    best = Some((dist, off));
+                }
+            }
+        }
+    }
+    delta + best.map(|(_, off)| off).unwrap_or(0)
+}
+
 pub fn hit(model: &Model, view: &ViewState, x: f64, y: f64) -> Hit {
     let t = view.t_of(x);
     if y < RULER_H {
@@ -283,8 +339,17 @@ fn draw_clip(
     left: f64,
     right: f64,
 ) {
-    let x0 = v.x_of(clip.start);
-    let x1 = v.x_of(clip.end());
+    let duration = match v.resize {
+        Some((id, len)) if id == clip.id => len,
+        _ => clip.duration,
+    };
+    let image = model.sources[clip.source].image;
+    let start = match &v.moving {
+        Some((ids, delta)) if ids.contains(&clip.id) => (clip.start as i64 + delta).max(0) as Ns,
+        _ => clip.start,
+    };
+    let x0 = v.x_of(start);
+    let x1 = v.x_of(start + duration);
     if x1 < left || x0 > right {
         return;
     }
@@ -292,7 +357,7 @@ fn draw_clip(
     let h = LANE_H - 2.0 * PAD;
     let w = (x1 - x0 - 1.0).max(1.0);
     let selected = v.selection.contains(&clip.id);
-    let color = lane_color(lane);
+    let color = if image { 0xc77a2e } else { lane_color(lane) };
 
     rounded(cr, x0 + 0.5, y, w, h, 4.0);
     rgb(cr, color, if selected { 1.0 } else { 0.75 });
@@ -317,8 +382,8 @@ fn draw_clip(
         let a = x0.max(left).ceil() as i64;
         let b = x1.min(right).floor() as i64;
         for px in a..b {
-            let t0 = clip.inpoint + v.t_of(px as f64).saturating_sub(clip.start);
-            let t1 = clip.inpoint + v.t_of(px as f64 + 1.0).saturating_sub(clip.start);
+            let t0 = clip.inpoint + v.t_of(px as f64).saturating_sub(start);
+            let t1 = clip.inpoint + v.t_of(px as f64 + 1.0).saturating_sub(start);
             let (i0, i1) = (peak_index(t0), peak_index(t1).max(peak_index(t0) + 1));
             let p = peaks
                 .get(i0..i1.min(peaks.len()))
@@ -338,11 +403,25 @@ fn draw_clip(
     if clip.linked {
         name.push_str("  (linked)");
     }
+    if image {
+        name.push_str(&format!("  ({})", format_time(duration)));
+    }
     rgb(cr, 0xffffff, 0.95);
     cr.set_font_size(11.0);
     cr.move_to(x0.max(left + LABEL_W) + 6.0, y + 14.0);
     cr.show_text(&name).ok();
     cr.restore().ok();
+
+    // Pictures get a grip on the right edge: drag it to change the length.
+    if image && w > 14.0 {
+        rgb(cr, 0xffffff, 0.8);
+        cr.set_line_width(1.0);
+        for dx in [5.5, 8.5] {
+            cr.move_to(x1 - dx, y + h / 2.0 - 7.0);
+            cr.line_to(x1 - dx, y + h / 2.0 + 7.0);
+        }
+        cr.stroke().ok();
+    }
 }
 
 #[cfg(test)]
@@ -360,6 +439,7 @@ mod tests {
             has_video: true,
             has_audio: true,
             video: None,
+            image: false,
         });
         m.append(v).unwrap();
         m
@@ -403,5 +483,32 @@ mod tests {
         assert_eq!(v.t_of(0.0), 0);
         assert_eq!(ruler_step(10.0), 10.0);
         assert_eq!(ruler_step(1000.0), 0.1);
+    }
+
+    #[test]
+    fn dragged_clips_snap_to_edges_and_red_line() {
+        let mut m = model(); // video 0-10 s
+        let mp3 = m.add_source(Source {
+            path: PathBuf::from("/tmp/b.mp3"),
+            uri: "file:///tmp/b.mp3".into(),
+            duration: 3 * SECOND,
+            has_video: false,
+            has_audio: true,
+            video: None,
+            image: false,
+        });
+        let song = m.append(mp3).unwrap(); // 0-3 s
+        let v = ViewState {
+            pps: 10.0, // 8 px = 0.8 s
+            playhead: 6 * SECOND,
+            ..Default::default()
+        };
+        let s = SECOND as i64;
+        // Start lands 0.5 s from the red line: snaps onto it.
+        assert_eq!(snap_delta(&m, &v, &[song], 55 * s / 10), 6 * s);
+        // End lands 0.3 s past the video's end (10 s): snaps to it.
+        assert_eq!(snap_delta(&m, &v, &[song], 73 * s / 10), 7 * s);
+        // Nothing near: unchanged.
+        assert_eq!(snap_delta(&m, &v, &[song], 2 * s), 2 * s);
     }
 }

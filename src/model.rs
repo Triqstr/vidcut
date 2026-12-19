@@ -19,6 +19,10 @@ pub type Ns = u64;
 pub const SECOND: Ns = 1_000_000_000;
 /// Pieces shorter than this (about one frame) are dropped rather than kept.
 pub const MIN_LEN: Ns = 40_000_000;
+/// How long a still image shows when it is first added.
+pub const IMAGE_DEFAULT: Ns = 5 * SECOND;
+/// A still image can be shown for any length; this stands in for "no end".
+pub const IMAGE_SOURCE_LEN: Ns = 24 * 3600 * SECOND;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Lane {
@@ -58,6 +62,8 @@ pub struct Source {
     pub has_audio: bool,
     /// Size and frame rate, when the file has video.
     pub video: Option<VideoFormat>,
+    /// A still picture (JPG, PNG, WebP) rather than a video.
+    pub image: bool,
 }
 
 impl Source {
@@ -245,20 +251,46 @@ impl Model {
                 linked,
                 start,
                 inpoint: 0,
-                duration: src.duration,
+                duration: if src.image {
+                    IMAGE_DEFAULT
+                } else {
+                    src.duration
+                },
             });
             Ok(id)
         })
     }
 
-    /// Cuts clips in two at `at`. Cuts the clips in `ids` that are under `at`,
-    /// or every clip under `at` if `ids` is empty. Returns the new right-hand pieces.
+    /// Cuts clips in two at `at`. Cuts the clips in `ids` that are under `at`;
+    /// if none of them is, the clips under `at` on the same tracks as `ids`
+    /// (so you can keep cutting after the first cut); and every clip under
+    /// `at` if `ids` is empty. Returns the new right-hand pieces.
     pub fn split(&mut self, ids: &[u64], at: Ns) -> EditResult<Vec<u64>> {
         self.edit(|s| {
-            let targets: Vec<usize> = (0..s.clips.len())
-                .filter(|&i| ids.is_empty() || ids.contains(&s.clips[i].id))
+            let under: Vec<usize> = (0..s.clips.len())
                 .filter(|&i| s.clips[i].contains_strictly(at))
                 .collect();
+            let selected: Vec<usize> = under
+                .iter()
+                .copied()
+                .filter(|&i| ids.contains(&s.clips[i].id))
+                .collect();
+            let lanes: Vec<Lane> = s
+                .clips
+                .iter()
+                .filter(|c| ids.contains(&c.id))
+                .map(|c| c.lane)
+                .collect();
+            let targets: Vec<usize> = if ids.is_empty() {
+                under
+            } else if !selected.is_empty() {
+                selected
+            } else {
+                under
+                    .into_iter()
+                    .filter(|&i| lanes.contains(&s.clips[i].lane))
+                    .collect()
+            };
             if targets.is_empty() {
                 return Err("Nothing to cut under the playhead.".into());
             }
@@ -341,6 +373,81 @@ impl Model {
                 }
             }
             Ok(())
+        })
+    }
+
+    /// Moves clips along the timeline by `delta` nanoseconds (negative = left).
+    /// They keep their tracks; a linked video's sound moves with it.
+    pub fn move_clips(&mut self, ids: &[u64], delta: i64) -> EditResult<()> {
+        let earliest = self
+            .state
+            .clips
+            .iter()
+            .filter(|c| ids.contains(&c.id))
+            .map(|c| c.start)
+            .min()
+            .ok_or("Select a clip to move first.")?;
+        // Nothing goes before the start of the timeline.
+        let delta = delta.max(-(earliest as i64));
+        if delta == 0 {
+            return Err("The clip did not move.".into());
+        }
+        self.edit(|s| {
+            for c in s.clips.iter_mut().filter(|c| ids.contains(&c.id)) {
+                c.start = (c.start as i64 + delta) as Ns;
+            }
+            if s.is_valid() {
+                Ok(())
+            } else {
+                Err("Another clip is in the way. Move or delete it first.".into())
+            }
+        })
+    }
+
+    /// Moves clips so the earliest one starts at `t`.
+    pub fn move_clips_to(&mut self, ids: &[u64], t: Ns) -> EditResult<()> {
+        let earliest = self
+            .state
+            .clips
+            .iter()
+            .filter(|c| ids.contains(&c.id))
+            .map(|c| c.start)
+            .min()
+            .ok_or("Select a clip to move first.")?;
+        self.move_clips(ids, t as i64 - earliest as i64)
+    }
+
+    /// Changes how long an image clip shows. Later clips on the Video and
+    /// Audio tracks move with it so picture and sound stay together; the MP3
+    /// track is left as it is.
+    pub fn set_image_length(&mut self, id: u64, length: Ns) -> EditResult<()> {
+        let is_image = self.clip(id).is_some_and(|c| self.sources[c.source].image);
+        if !is_image {
+            return Err("Only pictures can be made longer or shorter.".into());
+        }
+        let length = length.max(MIN_LEN * 3);
+        self.edit(|s| {
+            let i = s
+                .clips
+                .iter()
+                .position(|c| c.id == id)
+                .ok_or("No such clip.")?;
+            let old_end = s.clips[i].end();
+            let new_end = s.clips[i].start + length;
+            if new_end == old_end {
+                return Err("The length did not change.".into());
+            }
+            s.clips[i].duration = length;
+            for c in s.clips.iter_mut() {
+                if c.id != id && c.lane != Lane::Music && c.start >= old_end {
+                    c.start = c.start + new_end - old_end;
+                }
+            }
+            if s.is_valid() {
+                Ok(())
+            } else {
+                Err("There is no room to make the picture longer there.".into())
+            }
         })
     }
 
@@ -562,6 +669,7 @@ mod tests {
             has_video: video,
             has_audio: audio,
             video: None,
+            image: false,
         }
     }
 
@@ -634,6 +742,24 @@ mod tests {
         m.split(&[audio], 3 * S).unwrap();
         assert_eq!(spans(&m, Lane::Video), vec![(0, 10)]);
         assert_eq!(spans(&m, Lane::Audio), vec![(0, 3), (3, 10)]);
+    }
+
+    #[test]
+    fn cut_twice_with_first_piece_still_selected() {
+        // Select the clip, cut at 3 s, move to 6 s, cut again: the second cut
+        // lands on the right-hand piece even though the left one is selected.
+        let mut m = Model::new();
+        let v = m.add_source(source("a.mp4", 10, true, true));
+        let mp3 = m.add_source(source("b.mp3", 10, false, true));
+        let id = m.append(v).unwrap();
+        m.append(mp3).unwrap();
+        m.split(&[id], 3 * S).unwrap();
+        m.split(&[id], 6 * S).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 3), (3, 6), (6, 10)]);
+        assert_eq!(spans(&m, Lane::Music), vec![(0, 10)], "MP3 left alone");
+        let middle = m.clips().iter().find(|c| c.start == 3 * S).unwrap().id;
+        m.ripple_delete(&[middle]).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 3), (3, 7)]);
     }
 
     #[test]
@@ -839,5 +965,110 @@ mod tests {
         c.id = 99;
         f.clips.push(c);
         assert!(Model::from_file(&f, m.sources.clone()).is_err(), "overlap");
+    }
+
+    fn picture(name: &str) -> Source {
+        Source {
+            path: PathBuf::from(format!("/tmp/{name}")),
+            uri: format!("file:///tmp/{name}"),
+            duration: IMAGE_SOURCE_LEN,
+            has_video: true,
+            has_audio: false,
+            video: None,
+            image: true,
+        }
+    }
+
+    #[test]
+    fn images_show_for_five_seconds_and_can_change_length() {
+        let mut m = Model::new();
+        let v = m.add_source(source("a.mp4", 10, true, true));
+        let img = m.add_source(picture("p.png"));
+        let mp3 = m.add_source(source("b.mp3", 20, false, true));
+        let pic = m.append(img).unwrap();
+        m.append(v).unwrap();
+        m.append(mp3).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 5), (5, 15)]);
+        assert_eq!(spans(&m, Lane::Audio), vec![(5, 15)]);
+        assert!(!m.clip(pic).unwrap().linked);
+
+        // Longer: the video and its sound move right, the MP3 stays.
+        m.set_image_length(pic, 8 * S).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 8), (8, 18)]);
+        assert_eq!(spans(&m, Lane::Audio), vec![(8, 18)]);
+        assert_eq!(spans(&m, Lane::Music), vec![(0, 20)]);
+        // Shorter pulls them back.
+        m.set_image_length(pic, 2 * S).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 2), (2, 12)]);
+        assert!(m.set_image_length(pic, 2 * S).is_err(), "no change");
+        // Videos can't be stretched.
+        let vid = m
+            .clips()
+            .iter()
+            .find(|c| c.start == 2 * S && c.lane == Lane::Video)
+            .unwrap()
+            .id;
+        assert!(m.set_image_length(vid, 20 * S).is_err());
+        // One undo per change.
+        m.undo();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 8), (8, 18)]);
+    }
+
+    #[test]
+    fn image_can_be_cut_and_deleted_like_video() {
+        let mut m = Model::new();
+        let img = m.add_source(picture("p.png"));
+        let pic = m.append(img).unwrap();
+        let right = m.split(&[pic], 2 * S).unwrap()[0];
+        m.ripple_delete(&[pic]).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 3)]);
+        // The remaining piece is still a picture whose length can change.
+        m.set_image_length(right, 10 * S).unwrap();
+        assert_eq!(m.duration(), 10 * S);
+    }
+
+    #[test]
+    fn move_clips_left_right_and_to_a_time() {
+        let mut m = Model::new();
+        let v = m.add_source(source("a.mp4", 4, true, true));
+        let mp3 = m.add_source(source("b.mp3", 3, false, true));
+        let a = m.append(v).unwrap();
+        let b = m.append(v).unwrap(); // 4-8
+        let song = m.append(mp3).unwrap(); // 0-3
+        // Move the MP3 to start at 5 s; picture and sound don't move.
+        m.move_clips(&[song], 5 * S as i64).unwrap();
+        assert_eq!(spans(&m, Lane::Music), vec![(5, 8)]);
+        // A linked video moves with its sound.
+        m.move_clips(&[b], 2 * S as i64).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 4), (6, 10)]);
+        assert_eq!(spans(&m, Lane::Audio), vec![(0, 4), (6, 10)]);
+        // Into another clip: refused, nothing changes.
+        assert!(m.move_clips(&[b], -3 * S as i64).is_err());
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 4), (6, 10)]);
+        // Never before zero.
+        m.move_clips(&[a], -10 * S as i64).unwrap_err(); // already at 0: "did not move"
+        m.move_clips_to(&[b], 4 * S).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 4), (4, 8)]);
+        // Several at once keep their spacing.
+        m.move_clips(&[a, b], S as i64).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(1, 5), (5, 9)]);
+        m.move_clips(&[a, b], -5 * S as i64).unwrap();
+        assert_eq!(
+            spans(&m, Lane::Video),
+            vec![(0, 4), (4, 8)],
+            "stopped at zero"
+        );
+        // Detached sound moves on its own.
+        let snd = m.ungroup(&[a]).unwrap()[0];
+        assert!(
+            m.move_clips(&[snd], S as i64 / 2).is_err(),
+            "would run into b's sound"
+        );
+        m.move_clips(&[b], S as i64).unwrap();
+        m.move_clips(&[snd], S as i64 / 2).unwrap();
+        assert_eq!(m.clip(snd).unwrap().start, S / 2);
+        assert_eq!(m.clip(a).unwrap().start, 0);
+        assert!(m.undo());
+        assert_eq!(m.clip(snd).unwrap().start, 0);
     }
 }
