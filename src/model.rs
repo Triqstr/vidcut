@@ -96,6 +96,13 @@ pub struct Clip {
     /// Clips in the same group are selected and moved together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<u64>,
+    /// Sound volume: 1 plays the file as it is, 2 twice as loud, 0 silent.
+    #[serde(default = "normal_volume")]
+    pub volume: f64,
+}
+
+fn normal_volume() -> f64 {
+    1.0
 }
 
 fn normal_speed() -> f64 {
@@ -288,6 +295,7 @@ impl Model {
                 inpoint: 0,
                 speed: 1.0,
                 group: None,
+                volume: 1.0,
                 duration: if src.image {
                     IMAGE_DEFAULT
                 } else {
@@ -451,6 +459,32 @@ impl Model {
         self.edit(|s| {
             for c in s.clips.iter_mut().filter(|c| ids.contains(&c.id)) {
                 c.group = None;
+            }
+            Ok(())
+        })
+    }
+
+    /// True when the clip plays sound (a sound clip, or a video with its
+    /// sound still attached).
+    pub fn has_sound(&self, id: u64) -> bool {
+        self.clip(id).is_some_and(|c| {
+            (c.lane != Lane::Video || c.linked) && self.sources[c.source].has_audio
+        })
+    }
+
+    /// Sets the volume of clips. Each pair is (clip, volume).
+    pub fn set_volumes(&mut self, volumes: &[(u64, f64)]) -> EditResult<()> {
+        if volumes.is_empty() {
+            return Err("Select a clip with sound first.".into());
+        }
+        self.edit(|s| {
+            for &(id, volume) in volumes {
+                let c = s
+                    .clips
+                    .iter_mut()
+                    .find(|c| c.id == id)
+                    .ok_or("That clip is gone.")?;
+                c.volume = volume.clamp(0.0, crate::volume::MAX_VOLUME);
             }
             Ok(())
         })
@@ -657,6 +691,7 @@ impl Model {
                 ));
             }
             c.speed = c.speed.clamp(MIN_SPEED, MAX_SPEED);
+            c.volume = c.volume.clamp(0.0, crate::volume::MAX_VOLUME);
             c.duration = c
                 .duration
                 .min(((src.duration - c.inpoint) as f64 / c.speed) as Ns);

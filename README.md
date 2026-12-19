@@ -37,6 +37,9 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Group the selected clips so they are selected and moved together (a coloured band shows the group) | Menu ▸ Group selected clips | Ctrl+G |
 | Break up the group the selected clips are in | Menu ▸ Break up group | Ctrl+Shift+G |
 | Select one clip of a group on its own | Alt+click it | |
+| Level out volume: select the clip that sounds right, then | Menu ▸ Use as volume reference | |
+| …select the clips to change (Ctrl+click for more), then | Menu ▸ Match volume to reference | |
+| Set the volume of the selected clips by hand, or mute them | Menu ▸ Volume… | V |
 | Clear selection and marks | | Esc |
 
 ## Saving and exporting
@@ -55,7 +58,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.5.0_amd64.deb
+    sudo apt install ./vidcut_0.6.0_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 

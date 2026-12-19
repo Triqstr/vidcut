@@ -12,6 +12,7 @@ use gtk::{gdk, gio, glib};
 use crate::engine::{self, Engine};
 use crate::model::{EditResult, MAX_SPEED, MIN_SPEED, Model, Ns, SECOND, format_time};
 use crate::timeline_view::{self as tv, Hit, ViewState};
+use crate::volume;
 
 #[path = "window_files.rs"]
 mod files;
@@ -72,6 +73,9 @@ const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("split", &["s"], |w| w.split()),
     ("ungroup", &["u"], |w| w.ungroup()),
     ("group-clips", &["<Control>g"], |w| w.group_clips()),
+    ("volume-ref", &[], |w| w.set_volume_ref()),
+    ("match-volume", &[], |w| w.match_volume()),
+    ("volume", &["v"], |w| w.choose_volume()),
     ("ungroup-clips", &["<Control><Shift>g"], |w| {
         w.ungroup_clips()
     }),
@@ -816,6 +820,193 @@ impl VidCutWindow {
         );
     }
 
+    /// Selected clips that play sound.
+    fn sound_selection(&self) -> Vec<u64> {
+        let model = self.inner.model.borrow();
+        self.selection()
+            .into_iter()
+            .filter(|&id| model.has_sound(id))
+            .collect()
+    }
+
+    fn set_volume_ref(&self) {
+        let Some(id) = self.sound_selection().first().copied() else {
+            self.set_status(
+                "Select a clip with sound first. For a video whose sound was separated, select its sound in the Audio track.",
+            );
+            return;
+        };
+        self.inner.view.borrow_mut().volume_ref = Some(id);
+        self.set_status(
+            "Volume reference set (★). Now select the clips to change and choose Menu ▸ Match volume to reference.",
+        );
+        self.update_actions();
+        self.inner.area.queue_draw();
+    }
+
+    /// Makes the selected clips as loud as the reference clip.
+    fn match_volume(&self) {
+        let result = (|| {
+            let model = self.inner.model.borrow();
+            let view = self.inner.view.borrow();
+            let reference = view
+                .volume_ref
+                .and_then(|r| model.clip(r))
+                .filter(|c| model.has_sound(c.id))
+                .ok_or("Choose a volume reference first: select it, then Menu ▸ Use as volume reference.")?;
+            let level = |c: &crate::model::Clip| {
+                let wave = view
+                    .peaks
+                    .get(&c.source)
+                    .ok_or("Still reading the sound. Try again in a moment.")?;
+                volume::measure(c, wave).ok_or("silent")
+            };
+            let ref_level = level(reference).map_err(|e| {
+                if e == "silent" {
+                    "The reference clip is silent, so there is nothing to match."
+                } else {
+                    e
+                }
+            })?;
+            let mut volumes = Vec::new();
+            let (mut held, mut silent) = (0, 0);
+            for id in self.sound_selection() {
+                let Some(c) = model.clip(id).filter(|c| c.id != reference.id) else {
+                    continue;
+                };
+                match level(c) {
+                    Ok(l) => {
+                        let (v, limited) = volume::matching_volume(ref_level, reference.volume, l);
+                        held += limited as usize;
+                        volumes.push((id, v));
+                    }
+                    Err("silent") => silent += 1,
+                    Err(e) => return Err(e),
+                }
+            }
+            if volumes.is_empty() && silent == 0 {
+                return Err("Select the clips to change (not the reference itself).");
+            }
+            Ok((volumes, held, silent))
+        })();
+        let (volumes, held, silent) = match result {
+            Ok(r) => r,
+            Err(e) => {
+                self.set_status(e);
+                return;
+            }
+        };
+        let mut done = format!(
+            "Volume matched on {} clip{}.",
+            volumes.len(),
+            if volumes.len() == 1 { "" } else { "s" }
+        );
+        if held > 0 {
+            done.push_str(&format!(
+                " {held} could not be raised all the way without distorting its loudest part."
+            ));
+        }
+        if silent > 0 {
+            done.push_str(&format!(" {silent} silent clip(s) left as they were."));
+        }
+        if volumes.is_empty() {
+            self.set_status(&done);
+            return;
+        }
+        self.run_edit(&done, |m, _| m.set_volumes(&volumes));
+    }
+
+    /// Sets the volume of the selected clips by hand.
+    fn choose_volume(&self) {
+        let ids = self.sound_selection();
+        let Some(&first) = ids.first() else {
+            self.set_status("Select a clip with sound first.");
+            return;
+        };
+        let current = self
+            .inner
+            .model
+            .borrow()
+            .clip(first)
+            .map(|c| c.volume)
+            .unwrap_or(1.0);
+        let what = if ids.len() == 1 {
+            "Volume of the selected clip".to_string()
+        } else {
+            format!("Volume of {} clips", ids.len())
+        };
+        let max_db = volume::to_db(volume::MAX_VOLUME);
+        let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, -30.0, max_db, 0.5);
+        scale.set_width_request(360);
+        scale.set_value(volume::to_db(current).max(-30.0));
+        scale.add_mark(0.0, gtk::PositionType::Bottom, Some("normal"));
+        scale.add_mark(-30.0, gtk::PositionType::Bottom, Some("quiet"));
+        scale.add_mark(max_db, gtk::PositionType::Bottom, Some("loud"));
+        let label = gtk::Label::new(Some(&volume::db_label(current.max(volume::from_db(-30.0)))));
+        label.set_width_chars(9);
+        let l = label.clone();
+        scale.connect_value_changed(move |s| {
+            l.set_text(&volume::db_label(volume::from_db(s.value())))
+        });
+        let mute = gtk::CheckButton::with_label("Mute (no sound)");
+        mute.set_active(current <= 0.0);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.append(&scale);
+        row.append(&label);
+        let cancel = gtk::Button::with_label("Cancel");
+        let reset = gtk::Button::with_label("Normal");
+        let apply = gtk::Button::with_label("Apply");
+        apply.add_css_class("suggested-action");
+        let s = scale.clone();
+        let m = mute.clone();
+        reset.connect_clicked(move |_| {
+            s.set_value(0.0);
+            m.set_active(false);
+        });
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::End);
+        buttons.append(&reset);
+        buttons.append(&cancel);
+        buttons.append(&apply);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.set_margin_top(18);
+        content.set_margin_bottom(18);
+        content.set_margin_start(18);
+        content.set_margin_end(18);
+        content.append(&gtk::Label::builder().label(&what).xalign(0.0).build());
+        content.append(&row);
+        content.append(&mute);
+        content.append(&buttons);
+        let dialog = gtk::Window::builder()
+            .title("Volume")
+            .transient_for(&self.inner.window)
+            .modal(true)
+            .resizable(false)
+            .child(&content)
+            .build();
+        let d = dialog.clone();
+        cancel.connect_clicked(move |_| d.close());
+        let w = self.weak();
+        let d = dialog.clone();
+        apply.connect_clicked(move |_| {
+            let v = if mute.is_active() {
+                0.0
+            } else {
+                volume::from_db(scale.value())
+            };
+            d.close();
+            let Some(this) = Self::from_weak(&w) else {
+                return;
+            };
+            let volumes: Vec<(u64, f64)> = ids.iter().map(|&id| (id, v)).collect();
+            this.run_edit(
+                &format!("Volume set to {}.", volume::db_label(v)),
+                |m, _| m.set_volumes(&volumes),
+            );
+        });
+        dialog.present();
+    }
+
     fn group_clips(&self) {
         let ids = self.selection();
         let mut grouped = Vec::new();
@@ -1175,6 +1366,18 @@ impl VidCutWindow {
         enable("ungroup", linked);
         enable("group-clips", model.can_group(&view.selection));
         enable("ungroup-clips", model.in_group(&view.selection));
+        let sound = view.selection.iter().any(|&id| model.has_sound(id));
+        enable("volume-ref", sound);
+        enable("volume", sound);
+        let reference = view.volume_ref.filter(|&r| model.has_sound(r));
+        enable(
+            "match-volume",
+            reference.is_some()
+                && view
+                    .selection
+                    .iter()
+                    .any(|&id| Some(id) != reference && model.has_sound(id)),
+        );
         enable("delete", selected || view.gap.is_some());
         enable("ripple", selected);
         enable(
@@ -1487,8 +1690,13 @@ fn menu_button() -> gtk::MenuButton {
         "vc.ungroup-clips",
         "<Control><Shift>g",
     ));
+    let sound = gio::Menu::new();
+    sound.append(Some("Use as volume reference"), Some("vc.volume-ref"));
+    sound.append(Some("Match volume to reference"), Some("vc.match-volume"));
+    sound.append_item(&item("Volume…", "vc.volume", "v"));
     let menu = gio::Menu::new();
     menu.append_section(Some("Groups"), &groups);
+    menu.append_section(Some("Sound"), &sound);
     let popover = gtk::PopoverMenu::from_model(Some(&menu));
     gtk::MenuButton::builder()
         .label("Menu")

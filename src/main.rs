@@ -1,6 +1,7 @@
 mod engine;
 mod model;
 mod timeline_view;
+mod volume;
 mod window;
 
 use gtk::prelude::*;

@@ -7,6 +7,7 @@ use std::path::Path;
 use ges::prelude::*;
 
 use crate::model::{IMAGE_SOURCE_LEN, Lane, Model, Ns, Source, VideoFormat};
+use crate::volume::{BLOCKS_PER_SECOND, Waveform};
 
 pub struct Engine {
     timeline: ges::Timeline,
@@ -132,6 +133,19 @@ impl Engine {
                     tracks,
                 )
                 .map_err(|e| format!("Cannot place {}: {e}", source.file_name()))?;
+            if (clip.volume - 1.0).abs() > 1e-6 && tracks.contains(ges::TrackType::AUDIO) {
+                for child in ges_clip.children(false) {
+                    let is_sound = child
+                        .downcast_ref::<ges::TrackElement>()
+                        .and_then(|t| t.track())
+                        .is_some_and(|t| t.track_type() == ges::TrackType::AUDIO);
+                    if is_sound && child.is::<ges::AudioSource>() {
+                        child
+                            .set_child_property("volume", clip.volume.to_value())
+                            .map_err(|e| format!("Cannot change the volume: {e}"))?;
+                    }
+                }
+            }
             if sped {
                 let rate = clip.speed;
                 let mut effects = Vec::new();
@@ -340,13 +354,11 @@ impl Drop for Export {
     }
 }
 
-/// Loudness of a file's sound, as peaks from 0 to 1, `PEAKS_PER_SECOND` per second.
+/// Reads a file's sound: peaks and loudness, `BLOCKS_PER_SECOND` blocks a second.
 /// Slow for long files: run it off the main thread.
-pub const PEAKS_PER_SECOND: u32 = 50;
-
-pub fn waveform(uri: &str) -> Result<Vec<f32>, String> {
+pub fn waveform(uri: &str) -> Result<Waveform, String> {
     const RATE: u32 = 8000;
-    let per_peak = (RATE / PEAKS_PER_SECOND) as usize;
+    let per_peak = (RATE / BLOCKS_PER_SECOND) as usize;
 
     let pipeline = gst::Pipeline::new();
     // Only sound is decoded; any picture stream stays compressed and is thrown away.
@@ -399,8 +411,8 @@ pub fn waveform(uri: &str) -> Result<Vec<f32>, String> {
         .set_state(gst::State::Playing)
         .map_err(|e| e.to_string())?;
 
-    let mut peaks = Vec::new();
-    let (mut current, mut count) = (0f32, 0usize);
+    let mut wave = Waveform::default();
+    let (mut current, mut power, mut count) = (0f32, 0f64, 0usize);
     let result = loop {
         if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(200)) {
             let Some(buffer) = sample.buffer() else {
@@ -412,10 +424,13 @@ pub fn waveform(uri: &str) -> Result<Vec<f32>, String> {
             for chunk in map.as_slice().chunks_exact(4) {
                 let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).abs();
                 current = current.max(v);
+                power += (v as f64) * (v as f64);
                 count += 1;
                 if count == per_peak {
-                    peaks.push(current.min(1.0));
-                    (current, count) = (0.0, 0);
+                    wave.peaks.push(current.min(1.0));
+                    wave.rms
+                        .push(((power / count as f64).sqrt() as f32).min(1.0));
+                    (current, power, count) = (0.0, 0.0, 0);
                 }
             }
             continue;
@@ -434,14 +449,11 @@ pub fn waveform(uri: &str) -> Result<Vec<f32>, String> {
     let _ = pipeline.set_state(gst::State::Null);
     result?;
     if count > 0 {
-        peaks.push(current.min(1.0));
+        wave.peaks.push(current.min(1.0));
+        wave.rms
+            .push(((power / count as f64).sqrt() as f32).min(1.0));
     }
-    Ok(peaks)
-}
-
-/// How many peaks cover `ns` of sound.
-pub fn peak_index(ns: Ns) -> usize {
-    (ns as u128 * PEAKS_PER_SECOND as u128 / crate::model::SECOND as u128) as usize
+    Ok(wave)
 }
 
 #[cfg(test)]
@@ -560,7 +572,12 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        let p = waveform(&uri("sample.mp3")).unwrap();
+        let w = waveform(&uri("sample.mp3")).unwrap();
+        assert_eq!(w.peaks.len(), w.rms.len());
+        // A sine wave's average power is its peak divided by the square root of 2.
+        let ratio = w.rms[50] / w.peaks[50];
+        assert!((ratio - 0.707).abs() < 0.05, "{ratio}");
+        let p = w.peaks;
         assert!(
             (140..=160).contains(&p.len()),
             "3 s at 50/s, got {}",
@@ -570,7 +587,7 @@ mod tests {
             p.iter().skip(10).take(100).all(|&v| v > 0.08 && v < 0.2),
             "a steady tone at 1/8 volume"
         );
-        let p = waveform(&uri("sample.mp4")).unwrap();
+        let p = waveform(&uri("sample.mp4")).unwrap().peaks;
         assert!(
             (90..=110).contains(&p.len()),
             "2 s at 50/s, got {}",
@@ -793,5 +810,47 @@ mod tests {
                 "frame {i} shows picture {n}, expected {want}: {frames:?}"
             );
         }
+    }
+
+    #[test]
+    fn volume_changes_play_and_export() {
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let song = m.add_source(e.probe(&media("sample.mp3")).unwrap()); // 3 s tone
+        let video = m.add_source(e.probe(&media("sample.mp4")).unwrap()); // 2 s
+        let a = m.append(song).unwrap();
+        let v = m.append(video).unwrap();
+        m.move_clips(&[v], 3 * SECOND as i64).unwrap(); // 3-5 s
+        // Tone at half volume, the video's sound muted.
+        m.set_volumes(&[(a, 0.5), (v, 0.0)]).unwrap();
+        e.sync(&m).unwrap();
+        let out = std::env::temp_dir().join(format!("vidcut-volume-{}.mp4", std::process::id()));
+        let export = Export::start(&m, &out).unwrap();
+        let msg = export
+            .pipeline()
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(60),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("export finished in time");
+        assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
+        drop(export);
+        let before =
+            waveform(&gst::glib::filename_to_uri(media("sample.mp3"), None).unwrap()).unwrap();
+        let after = waveform(&gst::glib::filename_to_uri(&out, None).unwrap()).unwrap();
+        std::fs::remove_file(&out).ok();
+        let avg = |w: &[f32]| w.iter().map(|&r| r as f64).sum::<f64>() / w.len() as f64;
+        // The middle of the tone, away from the ends.
+        let ratio = avg(&after.rms[25..125]) / avg(&before.rms[25..125]);
+        assert!((ratio - 0.5).abs() < 0.05, "half volume, got {ratio}");
+        // The muted video sound is silent (the tone has ended by then).
+        assert!(
+            avg(&after.rms[170..240]) < 0.002,
+            "{:?}",
+            &after.rms[170..240]
+        );
     }
 }

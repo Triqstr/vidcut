@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use gtk::cairo;
 
-use crate::engine::peak_index;
 use crate::model::{Clip, Lane, Model, Ns, SECOND, format_time};
+use crate::volume::{Waveform, block_index as peak_index, db_label};
 
 pub const LABEL_W: f64 = 72.0;
 pub const RULER_H: f64 = 24.0;
@@ -34,7 +34,9 @@ pub struct ViewState {
     pub mark_in: Option<Ns>,
     pub mark_out: Option<Ns>,
     /// Waveform peaks per source index.
-    pub peaks: HashMap<usize, Rc<Vec<f32>>>,
+    pub peaks: HashMap<usize, Rc<Waveform>>,
+    /// Clip whose loudness other clips are matched to.
+    pub volume_ref: Option<u64>,
     /// A picture whose right edge is being dragged: (clip id, new length).
     pub resize: Option<(u64, Ns)>,
     /// Clips being dragged along the timeline: (clip ids, how far so far).
@@ -53,6 +55,7 @@ impl Default for ViewState {
             mark_in: None,
             mark_out: None,
             peaks: HashMap::new(),
+            volume_ref: None,
             resize: None,
             moving: None,
         }
@@ -400,9 +403,12 @@ fn draw_clip(
                 clip.inpoint + clip.source_offset(v.t_of(px as f64 + 1.0).saturating_sub(start));
             let (i0, i1) = (peak_index(t0), peak_index(t1).max(peak_index(t0) + 1));
             let p = peaks
-                .get(i0..i1.min(peaks.len()))
+                .peaks
+                .get(i0..i1.min(peaks.peaks.len()))
                 .and_then(|s| s.iter().copied().reduce(f32::max))
                 .unwrap_or(0.0) as f64;
+            // Louder or quieter as the clip's volume says.
+            let p = (p * clip.volume).min(1.0);
             cr.move_to(px as f64 + 0.5, mid - p * amp);
             cr.line_to(px as f64 + 0.5, mid + p * amp + 0.5);
         }
@@ -422,6 +428,12 @@ fn draw_clip(
     }
     if (clip.speed - 1.0).abs() > 1e-6 {
         name.push_str(&format!("  ({}×)", speed_label(clip.speed)));
+    }
+    if (clip.volume - 1.0).abs() > 1e-6 && clip.in_lane(lane) && lane != Lane::Video {
+        name.push_str(&format!("  ({})", db_label(clip.volume)));
+    }
+    if v.volume_ref == Some(clip.id) && lane != Lane::Video {
+        name.push_str("  ★ volume reference");
     }
     if image {
         name.push_str(&format!("  ({})", format_time(duration)));
