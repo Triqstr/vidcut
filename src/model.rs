@@ -88,12 +88,33 @@ pub struct Clip {
     pub start: Ns,
     /// Where the piece starts inside the source file.
     pub inpoint: Ns,
+    /// Length on the timeline.
     pub duration: Ns,
+    /// Playback speed: 2.0 plays twice as fast (and takes half as long).
+    #[serde(default = "normal_speed")]
+    pub speed: f64,
 }
+
+fn normal_speed() -> f64 {
+    1.0
+}
+
+pub const MIN_SPEED: f64 = 0.1;
+pub const MAX_SPEED: f64 = 10.0;
 
 impl Clip {
     pub fn end(&self) -> Ns {
         self.start + self.duration
+    }
+
+    /// How much of the source file this piece plays.
+    pub fn source_len(&self) -> Ns {
+        (self.duration as f64 * self.speed).round() as Ns
+    }
+
+    /// Position in the source file for timeline offset `t` into the clip.
+    pub fn source_offset(&self, t: Ns) -> Ns {
+        (t as f64 * self.speed).round() as Ns
     }
 
     /// Whether this clip shows in `lane`.
@@ -251,6 +272,7 @@ impl Model {
                 linked,
                 start,
                 inpoint: 0,
+                speed: 1.0,
                 duration: if src.image {
                     IMAGE_DEFAULT
                 } else {
@@ -266,51 +288,34 @@ impl Model {
     /// (so you can keep cutting after the first cut); and every clip under
     /// `at` if `ids` is empty. Returns the new right-hand pieces.
     pub fn split(&mut self, ids: &[u64], at: Ns) -> EditResult<Vec<u64>> {
+        self.edit(|s| split_in(s, ids, at))
+    }
+
+    /// Changes the speed of the selected clips (pictures are skipped).
+    /// Later clips on the same tracks move so nothing overlaps or leaves a gap.
+    pub fn set_speed(&mut self, ids: &[u64], speed: f64) -> EditResult<()> {
+        let sources = self.sources.clone();
+        self.edit(|s| set_speed_in(s, &sources, ids, speed))
+    }
+
+    /// Changes the speed of everything between `a` and `b` on every track,
+    /// cutting clips at `a` and `b` first. One undo step.
+    pub fn set_speed_range(&mut self, a: Ns, b: Ns, speed: f64) -> EditResult<()> {
+        let (a, b) = (a.min(b), a.max(b));
+        if b - a < MIN_LEN {
+            return Err("Mark a start (I) and an end (O) first.".into());
+        }
+        let sources = self.sources.clone();
         self.edit(|s| {
-            let under: Vec<usize> = (0..s.clips.len())
-                .filter(|&i| s.clips[i].contains_strictly(at))
-                .collect();
-            let selected: Vec<usize> = under
-                .iter()
-                .copied()
-                .filter(|&i| ids.contains(&s.clips[i].id))
-                .collect();
-            let lanes: Vec<Lane> = s
+            let _ = split_in(s, &[], a);
+            let _ = split_in(s, &[], b);
+            let ids: Vec<u64> = s
                 .clips
                 .iter()
-                .filter(|c| ids.contains(&c.id))
-                .map(|c| c.lane)
+                .filter(|c| c.start >= a && c.end() <= b)
+                .map(|c| c.id)
                 .collect();
-            let targets: Vec<usize> = if ids.is_empty() {
-                under
-            } else if !selected.is_empty() {
-                selected
-            } else {
-                under
-                    .into_iter()
-                    .filter(|&i| lanes.contains(&s.clips[i].lane))
-                    .collect()
-            };
-            if targets.is_empty() {
-                return Err("Nothing to cut under the playhead.".into());
-            }
-            let mut new_ids = Vec::new();
-            for i in targets {
-                let id = s.new_id();
-                let left = &mut s.clips[i];
-                let cut = at - left.start;
-                let right = Clip {
-                    id,
-                    start: at,
-                    inpoint: left.inpoint + cut,
-                    duration: left.duration - cut,
-                    ..left.clone()
-                };
-                left.duration = cut;
-                s.clips.push(right);
-                new_ids.push(id);
-            }
-            Ok(new_ids)
+            set_speed_in(s, &sources, &ids, speed)
         })
     }
 
@@ -515,7 +520,7 @@ impl Model {
                         out.push(Clip {
                             id,
                             start: a,
-                            inpoint: c.inpoint + (b - c.start),
+                            inpoint: c.inpoint + c.source_offset(b - c.start),
                             duration: c.end() - b,
                             ..c
                         });
@@ -576,7 +581,10 @@ impl Model {
                     src.file_name()
                 ));
             }
-            c.duration = c.duration.min(src.duration - c.inpoint);
+            c.speed = c.speed.clamp(MIN_SPEED, MAX_SPEED);
+            c.duration = c
+                .duration
+                .min(((src.duration - c.inpoint) as f64 / c.speed) as Ns);
             if c.linked && !(src.has_video && src.has_audio) {
                 c.linked = false;
             }
@@ -593,6 +601,99 @@ impl Model {
             undo: Vec::new(),
             redo: Vec::new(),
         })
+    }
+}
+
+/// See `Model::split`.
+fn split_in(s: &mut State, ids: &[u64], at: Ns) -> EditResult<Vec<u64>> {
+    let under: Vec<usize> = (0..s.clips.len())
+        .filter(|&i| s.clips[i].contains_strictly(at))
+        .collect();
+    let selected: Vec<usize> = under
+        .iter()
+        .copied()
+        .filter(|&i| ids.contains(&s.clips[i].id))
+        .collect();
+    let lanes: Vec<Lane> = s
+        .clips
+        .iter()
+        .filter(|c| ids.contains(&c.id))
+        .map(|c| c.lane)
+        .collect();
+    let targets: Vec<usize> = if ids.is_empty() {
+        under
+    } else if !selected.is_empty() {
+        selected
+    } else {
+        under
+            .into_iter()
+            .filter(|&i| lanes.contains(&s.clips[i].lane))
+            .collect()
+    };
+    if targets.is_empty() {
+        return Err("Nothing to cut under the playhead.".into());
+    }
+    let mut new_ids = Vec::new();
+    for i in targets {
+        let id = s.new_id();
+        let left = &mut s.clips[i];
+        let cut = at - left.start;
+        let right = Clip {
+            id,
+            start: at,
+            inpoint: left.inpoint + left.source_offset(cut),
+            duration: left.duration - cut,
+            ..left.clone()
+        };
+        left.duration = cut;
+        s.clips.push(right);
+        new_ids.push(id);
+    }
+    Ok(new_ids)
+}
+
+/// See `Model::set_speed`.
+fn set_speed_in(s: &mut State, sources: &[Source], ids: &[u64], speed: f64) -> EditResult<()> {
+    if !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
+        return Err(format!(
+            "Speed must be between {MIN_SPEED}× and {MAX_SPEED}×."
+        ));
+    }
+    let mut targets: Vec<usize> = (0..s.clips.len())
+        .filter(|&i| ids.contains(&s.clips[i].id) && !sources[s.clips[i].source].image)
+        .collect();
+    if targets.is_empty() {
+        return Err("Select a video or sound clip, or mark a range, to change its speed.".into());
+    }
+    // Right to left, so each move is measured from where things are now.
+    targets.sort_by_key(|&i| std::cmp::Reverse(s.clips[i].start));
+    let mut changed = false;
+    for i in targets {
+        let c = &s.clips[i];
+        let (id, old_end, source_len) = (c.id, c.end(), c.source_len());
+        // Later clips on this clip's own tracks move along.
+        let lanes: Vec<Lane> = Lane::ALL.into_iter().filter(|&l| c.in_lane(l)).collect();
+        let new_len = ((source_len as f64 / speed).round() as Ns).max(MIN_LEN);
+        if new_len == c.duration && (c.speed - speed).abs() < 1e-9 {
+            continue;
+        }
+        changed = true;
+        let new_end = c.start + new_len;
+        s.clips[i].speed = speed;
+        s.clips[i].duration = new_len;
+        for other in s.clips.iter_mut() {
+            if other.id != id && other.start >= old_end && lanes.iter().any(|&l| other.in_lane(l)) {
+                other.start = other.start + new_end - old_end;
+            }
+        }
+    }
+    if !changed {
+        return Err("That is already the speed.".into());
+    }
+    if s.is_valid() {
+        Ok(())
+    } else {
+        Err("There is no room to slow that down: another clip is in the way.".into())
     }
 }
 
@@ -1070,5 +1171,71 @@ mod tests {
         assert_eq!(m.clip(a).unwrap().start, 0);
         assert!(m.undo());
         assert_eq!(m.clip(snd).unwrap().start, 0);
+    }
+
+    #[test]
+    fn speed_up_and_slow_down_a_clip() {
+        let mut m = Model::new();
+        let v = m.add_source(source("a.mp4", 10, true, true));
+        let mp3 = m.add_source(source("b.mp3", 20, false, true));
+        let a = m.append(v).unwrap();
+        m.append(v).unwrap(); // 10-20
+        m.append(mp3).unwrap();
+        // Twice as fast: 5 s long, the next video moves left, the MP3 stays.
+        m.set_speed(&[a], 2.0).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 5), (5, 15)]);
+        assert_eq!(spans(&m, Lane::Audio), vec![(0, 5), (5, 15)]);
+        assert_eq!(spans(&m, Lane::Music), vec![(0, 20)]);
+        assert_eq!(
+            m.clip(a).unwrap().source_len(),
+            10 * S,
+            "still plays all 10 s of the file"
+        );
+        // Half speed: 20 s long.
+        m.set_speed(&[a], 0.5).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 20), (20, 30)]);
+        // Back to normal.
+        m.set_speed(&[a], 1.0).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 10), (10, 20)]);
+        assert!(m.set_speed(&[a], 1.0).is_err(), "no change");
+        assert!(m.set_speed(&[a], 50.0).is_err(), "too fast");
+        m.undo();
+        assert_eq!(m.clip(a).unwrap().speed, 0.5);
+    }
+
+    #[test]
+    fn cutting_a_sped_up_clip_keeps_the_right_frames() {
+        let (mut m, id) = one_video(); // 10 s
+        m.set_speed(&[id], 2.0).unwrap(); // 5 s on the timeline
+        let right = m.split(&[], 2 * S).unwrap()[0];
+        let r = m.clip(right).unwrap();
+        // 2 s on the timeline at 2x is 4 s into the file.
+        assert_eq!(
+            (r.start, r.inpoint, r.duration, r.speed),
+            (2 * S, 4 * S, 3 * S, 2.0)
+        );
+    }
+
+    #[test]
+    fn speed_of_a_marked_section() {
+        let mut m = Model::new();
+        let v = m.add_source(source("a.mp4", 10, true, true));
+        let mp3 = m.add_source(source("b.mp3", 10, false, true));
+        m.append(v).unwrap();
+        m.append(mp3).unwrap();
+        // 2-6 s at half speed: that section becomes 8 s long on every track.
+        m.set_speed_range(2 * S, 6 * S, 0.5).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 2), (2, 10), (10, 14)]);
+        assert_eq!(spans(&m, Lane::Music), vec![(0, 2), (2, 10), (10, 14)]);
+        // One step to undo all of it.
+        m.undo();
+        assert_eq!(spans(&m, Lane::Video), vec![(0, 10)]);
+    }
+
+    #[test]
+    fn old_project_files_play_at_normal_speed() {
+        let json = r#"{"id":1,"source":0,"lane":"Video","linked":true,"start":0,"inpoint":0,"duration":5}"#;
+        let c: Clip = serde_json::from_str(json).unwrap();
+        assert_eq!(c.speed, 1.0);
     }
 }

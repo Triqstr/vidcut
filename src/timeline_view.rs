@@ -382,8 +382,9 @@ fn draw_clip(
         let a = x0.max(left).ceil() as i64;
         let b = x1.min(right).floor() as i64;
         for px in a..b {
-            let t0 = clip.inpoint + v.t_of(px as f64).saturating_sub(start);
-            let t1 = clip.inpoint + v.t_of(px as f64 + 1.0).saturating_sub(start);
+            let t0 = clip.inpoint + clip.source_offset(v.t_of(px as f64).saturating_sub(start));
+            let t1 =
+                clip.inpoint + clip.source_offset(v.t_of(px as f64 + 1.0).saturating_sub(start));
             let (i0, i1) = (peak_index(t0), peak_index(t1).max(peak_index(t0) + 1));
             let p = peaks
                 .get(i0..i1.min(peaks.len()))
@@ -402,6 +403,9 @@ fn draw_clip(
     let mut name = model.sources[clip.source].file_name();
     if clip.linked {
         name.push_str("  (linked)");
+    }
+    if (clip.speed - 1.0).abs() > 1e-6 {
+        name.push_str(&format!("  ({}×)", speed_label(clip.speed)));
     }
     if image {
         name.push_str(&format!("  ({})", format_time(duration)));
@@ -422,6 +426,12 @@ fn draw_clip(
         }
         cr.stroke().ok();
     }
+}
+
+/// 2.0 -> "2", 0.75 -> "0.75", 1.5 -> "1.5".
+pub fn speed_label(speed: f64) -> String {
+    let s = format!("{speed:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 #[cfg(test)]

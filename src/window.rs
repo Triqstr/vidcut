@@ -10,7 +10,7 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use crate::engine::{self, Engine};
-use crate::model::{EditResult, Model, Ns, SECOND, format_time};
+use crate::model::{EditResult, MAX_SPEED, MIN_SPEED, Model, Ns, SECOND, format_time};
 use crate::timeline_view::{self as tv, Hit, ViewState};
 
 #[path = "window_files.rs"]
@@ -48,6 +48,8 @@ struct Inner {
     /// Dragging along the ruler: where the drag began.
     scrub_from: Cell<Option<(f64, f64)>>,
     bus_watch: OnceCell<gst::bus::BusWatchGuard>,
+    /// After restarting the preview: where to go, and whether to play on.
+    pending: Cell<Option<(Ns, bool)>>,
     /// Where the project was last saved or opened from.
     project_path: RefCell<Option<PathBuf>>,
     /// Changed since the last save.
@@ -82,6 +84,7 @@ const ACTIONS: &[(&str, &[&str], Handler)] = &[
         w.nudge_seconds(1)
     }),
     ("to-playhead", &["p"], |w| w.move_to_playhead()),
+    ("speed", &["r"], |w| w.choose_speed()),
     ("mark-in", &["i"], |w| w.mark(true)),
     ("mark-out", &["o"], |w| w.mark(false)),
     ("delete-range", &["x"], |w| w.delete_range()),
@@ -207,6 +210,11 @@ impl VidCutWindow {
                 "Move the selected clips so they start at the red line (P). \
                  You can also drag clips; comma/period nudge one frame, Shift+comma/period one second",
             ),
+            (
+                "Speed…",
+                "vc.speed",
+                "Speed up or slow down the selected clips, or the marked range on every track (R)",
+            ),
         ] {
             bar.append(&text_button(label, action, tip));
         }
@@ -236,9 +244,7 @@ impl VidCutWindow {
             "vc.close-gaps",
             "Remove empty space where every track is empty (G)",
         ));
-        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        bar.append(&spacer);
+        bar.append(&separator());
         bar.append(&icon_button(
             "zoom-out-symbolic",
             "vc.zoom-out",
@@ -276,14 +282,22 @@ impl VidCutWindow {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
         content.set_margin_bottom(4);
         content.append(&picture);
-        content.append(&bar);
+        // On a narrow screen the toolbar scrolls sideways instead of
+        // making the window wider than the screen.
+        let bar_scroll = gtk::ScrolledWindow::builder()
+            .child(&bar)
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .build();
+        content.append(&bar_scroll);
         content.append(&scroller);
         content.append(&status);
 
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title("VidCut")
-            .default_width(1100)
+            .default_width(1360)
             .default_height(780)
             .titlebar(&header)
             .child(&content)
@@ -306,6 +320,7 @@ impl VidCutWindow {
                 started: Cell::new(false),
                 scrub_from: Cell::new(None),
                 bus_watch: OnceCell::new(),
+                pending: Cell::new(None),
                 project_path: RefCell::new(None),
                 dirty: Cell::new(false),
                 closing: Cell::new(false),
@@ -847,6 +862,110 @@ impl VidCutWindow {
         }
     }
 
+    /// Asks for a speed and applies it to the selected clips, or with nothing
+    /// selected, to the marked range on every track.
+    fn choose_speed(&self) {
+        let inner = &self.inner;
+        let (what, current, range) = {
+            let model = inner.model.borrow();
+            let view = inner.view.borrow();
+            let picked: Vec<&crate::model::Clip> = view
+                .selection
+                .iter()
+                .filter_map(|&id| model.clip(id))
+                .filter(|c| !model.sources[c.source].image)
+                .collect();
+            if let Some(first) = picked.first() {
+                let what = if picked.len() == 1 {
+                    format!("Speed of {}", model.sources[first.source].file_name())
+                } else {
+                    format!("Speed of {} clips", picked.len())
+                };
+                (what, first.speed, None)
+            } else if let Some((a, b)) = view.marked_range() {
+                (
+                    format!(
+                        "Speed of {} to {} on every track",
+                        format_time(a),
+                        format_time(b)
+                    ),
+                    1.0,
+                    Some((a, b)),
+                )
+            } else {
+                drop(model);
+                drop(view);
+                self.set_status(
+                    "Select a clip (or mark a range with I and O) to change its speed.",
+                );
+                return;
+            }
+        };
+
+        let spin = gtk::SpinButton::with_range(MIN_SPEED, MAX_SPEED, 0.05);
+        spin.set_digits(2);
+        spin.set_value(current);
+        let presets = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        for p in [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0] {
+            let b = gtk::Button::with_label(&format!("{}×", tv::speed_label(p)));
+            let spin = spin.clone();
+            b.connect_clicked(move |_| spin.set_value(p));
+            presets.append(&b);
+        }
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.append(&gtk::Label::new(Some("Speed:")));
+        row.append(&spin);
+        row.append(&gtk::Label::new(Some(
+            "× (2 = twice as fast, 0.5 = half speed)",
+        )));
+        let cancel = gtk::Button::with_label("Cancel");
+        let apply = gtk::Button::with_label("Apply");
+        apply.add_css_class("suggested-action");
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::End);
+        buttons.append(&cancel);
+        buttons.append(&apply);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        content.set_margin_top(18);
+        content.set_margin_bottom(18);
+        content.set_margin_start(18);
+        content.set_margin_end(18);
+        content.append(&gtk::Label::builder().label(&what).xalign(0.0).build());
+        content.append(&presets);
+        content.append(&row);
+        content.append(&buttons);
+        let dialog = gtk::Window::builder()
+            .title("Change speed")
+            .transient_for(&inner.window)
+            .modal(true)
+            .resizable(false)
+            .child(&content)
+            .build();
+        let d = dialog.clone();
+        cancel.connect_clicked(move |_| d.close());
+        let w = self.weak();
+        let d = dialog.clone();
+        let ids = self.selection();
+        apply.connect_clicked(move |_| {
+            let speed = spin.value();
+            d.close();
+            let Some(this) = Self::from_weak(&w) else {
+                return;
+            };
+            let done = format!("Speed set to {}×.", tv::speed_label(speed));
+            match range {
+                Some((a, b)) => {
+                    this.run_edit(&done, |m, _| m.set_speed_range(a, b, speed));
+                }
+                None => {
+                    this.run_edit(&done, |m, _| m.set_speed(&ids, speed));
+                }
+            }
+        });
+        dialog.present();
+        apply.grab_focus();
+    }
+
     /// Says where the selected clips now start.
     fn show_selected_start(&self) {
         let start = {
@@ -941,7 +1060,9 @@ impl VidCutWindow {
         let inner = &self.inner;
         self.set_dirty(true);
         let was_playing = inner.playing.get();
-        if was_playing {
+        // Pause while the timeline changes; the change is applied before
+        // playback carries on.
+        if inner.started.get() {
             let _ = inner.pipeline.set_state(gst::State::Paused);
         }
         let result = inner.engine.borrow_mut().sync(&inner.model.borrow());
@@ -963,19 +1084,23 @@ impl VidCutWindow {
             let _ = inner.pipeline.set_state(gst::State::Null);
             inner.started.set(false);
             self.set_playing(false);
-        } else if !inner.started.get() {
-            // First frame. Everything is added before this, because changing
-            // the timeline while the preview is still loading can stall it.
-            let _ = inner.pipeline.set_state(gst::State::Paused);
-            inner.started.set(true);
         } else {
             let t = inner.view.borrow().playhead;
-            self.seek(t);
-            if was_playing && t < duration {
-                let _ = inner.pipeline.set_state(gst::State::Playing);
+            let resume = was_playing && t + 100_000_000 < duration;
+            if inner.started.get() {
+                // The timeline change is already applied (commit_sync): go back
+                // to the red line and carry on playing if it was.
+                self.seek(t);
+                if resume {
+                    let _ = inner.pipeline.set_state(gst::State::Playing);
+                }
             } else {
-                self.set_playing(false);
+                // First frame. Once it is ready (ASYNC_DONE), go to the red line.
+                inner.pending.set(Some((t, resume)));
+                let _ = inner.pipeline.set_state(gst::State::Paused);
+                inner.started.set(true);
             }
+            self.set_playing(resume);
         }
         self.show_time();
         self.resize_timeline();
@@ -1023,6 +1148,14 @@ impl VidCutWindow {
         enable("ungroup", linked);
         enable("delete", selected || view.gap.is_some());
         enable("ripple", selected);
+        enable(
+            "speed",
+            view.selection.iter().any(|&id| {
+                model
+                    .clip(id)
+                    .is_some_and(|c| !model.sources[c.source].image)
+            }) || (view.selection.is_empty() && view.marked_range().is_some()),
+        );
         for name in [
             "to-playhead",
             "nudge-left",
@@ -1085,6 +1218,13 @@ impl VidCutWindow {
         if inner.model.borrow().is_empty() {
             return;
         }
+        // The preview is still restarting after an edit: just change what
+        // happens when it is ready.
+        if let Some((t, play)) = inner.pending.get() {
+            inner.pending.set(Some((t, !play)));
+            self.set_playing(!play);
+            return;
+        }
         if inner.playing.get() {
             let _ = inner.pipeline.set_state(gst::State::Paused);
             self.set_playing(false);
@@ -1116,7 +1256,10 @@ impl VidCutWindow {
         let inner = &self.inner;
         let to = to.min(inner.model.borrow().duration());
         inner.view.borrow_mut().playhead = to;
-        if inner.started.get() {
+        if let Some((_, play)) = inner.pending.get() {
+            // Still restarting after an edit: go there once it is ready.
+            inner.pending.set(Some((to, play)));
+        } else if inner.started.get() {
             let _ = inner.pipeline.seek_simple(
                 gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
                 gst::ClockTime::from_nseconds(to),
@@ -1139,7 +1282,11 @@ impl VidCutWindow {
 
     fn update_position(&self) {
         let inner = &self.inner;
-        if !inner.started.get() || !inner.playing.get() || inner.scrub_from.get().is_some() {
+        if !inner.started.get()
+            || !inner.playing.get()
+            || inner.scrub_from.get().is_some()
+            || inner.pending.get().is_some()
+        {
             return;
         }
         let Some(pos) = inner.pipeline.query_position::<gst::ClockTime>() else {
@@ -1171,6 +1318,16 @@ impl VidCutWindow {
     fn on_bus_message(&self, msg: &gst::Message) {
         use gst::MessageView;
         match msg.view() {
+            MessageView::AsyncDone(_) => {
+                if let Some((t, play)) = self.inner.pending.take() {
+                    if t > 0 {
+                        self.seek(t);
+                    }
+                    if play {
+                        let _ = self.inner.pipeline.set_state(gst::State::Playing);
+                    }
+                }
+            }
             MessageView::Eos(_) => {
                 let _ = self.inner.pipeline.set_state(gst::State::Paused);
                 self.set_playing(false);

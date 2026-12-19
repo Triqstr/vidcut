@@ -111,22 +111,52 @@ impl Engine {
                 (Lane::Video, false) => ges::TrackType::VIDEO,
                 (Lane::Audio | Lane::Music, _) => ges::TrackType::AUDIO,
             };
-            self.layers[&clip.lane]
+            // A picture always starts at its (only) frame.
+            let inpoint = if source.image { 0 } else { clip.inpoint };
+            let sped = !source.image && (clip.speed - 1.0).abs() > 1e-6;
+            // With a speed change the clip is first placed with the length of
+            // file it plays, then the speed effect is added and the timeline
+            // length set (GES checks the file is long enough at each step).
+            let place_len = if sped {
+                clip.source_len()
+                    .min(source.duration.saturating_sub(inpoint))
+            } else {
+                clip.duration
+            };
+            let ges_clip = self.layers[&clip.lane]
                 .add_asset_full(
                     &asset,
                     Some(gst::ClockTime::from_nseconds(clip.start)),
-                    // A picture always starts at its (only) frame.
-                    Some(gst::ClockTime::from_nseconds(if source.image {
-                        0
-                    } else {
-                        clip.inpoint
-                    })),
-                    Some(gst::ClockTime::from_nseconds(clip.duration)),
+                    Some(gst::ClockTime::from_nseconds(inpoint)),
+                    Some(gst::ClockTime::from_nseconds(place_len)),
                     tracks,
                 )
                 .map_err(|e| format!("Cannot place {}: {e}", source.file_name()))?;
+            if sped {
+                let rate = clip.speed;
+                let mut effects = Vec::new();
+                if tracks.contains(ges::TrackType::VIDEO) {
+                    effects.push(format!("videorate rate={rate}"));
+                }
+                if tracks.contains(ges::TrackType::AUDIO) {
+                    // "tempo" changes speed but keeps voices at their normal pitch.
+                    effects.push(format!("pitch tempo={rate}"));
+                }
+                for desc in effects {
+                    let effect = ges::Effect::new(&desc).map_err(|e| e.to_string())?;
+                    ges_clip.add(&effect).map_err(|e| {
+                        format!("Cannot change speed of {}: {e}", source.file_name())
+                    })?;
+                }
+                if !ges_clip.set_duration(gst::ClockTime::from_nseconds(clip.duration)) {
+                    return Err(format!(
+                        "Cannot change the speed of {}. Is gstreamer1.0-plugins-bad installed?",
+                        source.file_name()
+                    ));
+                }
+            }
         }
-        self.timeline.commit();
+        self.timeline.commit_sync();
         Ok(())
     }
 
@@ -658,5 +688,29 @@ mod tests {
         assert!(near(written.duration, 2 * SECOND));
         let f = written.video.unwrap();
         assert_eq!((f.width, f.height, f.fps_n), (320, 180, 30));
+    }
+
+    #[test]
+    fn speed_changes_play_and_export() {
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("sample.mp4")).unwrap()); // 2 s
+        let a = m.add_source(e.probe(&media("sample.mp3")).unwrap()); // 3 s
+        let fast = m.append(v).unwrap();
+        let slow = m.append(v).unwrap();
+        let song = m.append(a).unwrap();
+        m.set_speed(&[fast], 2.0).unwrap(); // 1 s
+        m.set_speed(&[slow], 0.5).unwrap(); // 4 s
+        m.set_speed(&[song], 1.5).unwrap(); // 2 s
+        e.sync(&m).unwrap();
+        assert!(
+            near(e.timeline().duration().nseconds(), 5 * SECOND),
+            "{}",
+            e.timeline().duration()
+        );
+        let written = export_to_temp(&m, "speed");
+        assert!(near(written.duration, 5 * SECOND), "{}", written.duration);
+        assert!(written.has_video && written.has_audio);
     }
 }
