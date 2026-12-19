@@ -15,6 +15,36 @@ pub struct Engine {
     assets: HashMap<String, ges::UriClipAsset>,
     /// Picture size and rate the timeline is set to.
     format: Option<VideoFormat>,
+    /// The GES clip made for each model clip, and what it was made from.
+    placed: HashMap<u64, (Placed, ges::Clip)>,
+}
+
+/// Everything about a model clip except where it starts. While these stay
+/// the same, a clip that moves is only moved, not rebuilt: rebuilding clips
+/// many times a second (holding down a nudge key) crashed GStreamer.
+#[derive(Clone, Copy, PartialEq)]
+struct Placed {
+    source: usize,
+    lane: Lane,
+    linked: bool,
+    inpoint: Ns,
+    duration: Ns,
+    speed: u64,
+    volume: u64,
+}
+
+impl Placed {
+    fn of(c: &crate::model::Clip) -> Self {
+        Placed {
+            source: c.source,
+            lane: c.lane,
+            linked: c.linked,
+            inpoint: c.inpoint,
+            duration: c.duration,
+            speed: c.speed.to_bits(),
+            volume: c.volume.to_bits(),
+        }
+    }
 }
 
 impl Engine {
@@ -30,6 +60,7 @@ impl Engine {
             layers,
             assets: HashMap::new(),
             format: None,
+            placed: HashMap::new(),
         }
     }
 
@@ -87,16 +118,84 @@ impl Engine {
         Ok(source)
     }
 
-    /// Rebuilds the GES timeline so it matches `model`.
+    /// Updates the GES timeline so it matches `model`. Clips that only moved
+    /// are moved; changed clips are rebuilt.
     pub fn sync(&mut self, model: &Model) -> Result<(), String> {
-        // Before adding clips, so they are sized to fill the picture.
-        self.set_video_format(model);
-        for layer in self.layers.values() {
-            for clip in layer.clips() {
-                let _ = layer.remove_clip(&clip);
+        let result = self.update(model);
+        self.timeline.commit_sync();
+        result
+    }
+
+    fn update(&mut self, model: &Model) -> Result<(), String> {
+        // Before adding clips, so they are sized to fill the picture. A new
+        // size means every clip is rebuilt.
+        if self.set_video_format(model) {
+            self.remove_all();
+        }
+        // Take away clips that are gone or changed.
+        let wanted: HashMap<u64, Placed> = model
+            .clips()
+            .iter()
+            .map(|c| (c.id, Placed::of(c)))
+            .collect();
+        let stale: Vec<u64> = self
+            .placed
+            .iter()
+            .filter(|(id, (p, _))| wanted.get(id) != Some(p))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in stale {
+            if let Some((p, clip)) = self.placed.remove(&id) {
+                let _ = self.layers[&p.lane].remove_clip(&clip);
             }
         }
+        // Move the ones that moved: leftward moves from the left, rightward
+        // moves from the right, so they don't pass over each other.
+        let mut moves: Vec<(i64, Ns, u64)> = model
+            .clips()
+            .iter()
+            .filter_map(|c| {
+                let (_, g) = self.placed.get(&c.id)?;
+                let now = g.start().nseconds();
+                (now != c.start).then(|| (c.start as i64 - now as i64, c.start, c.id))
+            })
+            .collect();
+        moves.sort_by_key(|&(delta, start, _)| {
+            if delta < 0 {
+                (0, start as i64)
+            } else {
+                (1, -(start as i64))
+            }
+        });
+        for (_, start, id) in moves {
+            let moved = self.placed[&id]
+                .1
+                .set_start(gst::ClockTime::from_nseconds(start));
+            if !moved && let Some((p, clip)) = self.placed.remove(&id) {
+                // GES refused: rebuild it below instead.
+                let _ = self.layers[&p.lane].remove_clip(&clip);
+            }
+        }
+        // Add the new and changed ones.
         for clip in model.clips() {
+            if self.placed.contains_key(&clip.id) {
+                continue;
+            }
+            let ges_clip = self.place(model, clip)?;
+            self.placed.insert(clip.id, (Placed::of(clip), ges_clip));
+        }
+        Ok(())
+    }
+
+    fn remove_all(&mut self) {
+        for (_, (p, clip)) in self.placed.drain() {
+            let _ = self.layers[&p.lane].remove_clip(&clip);
+        }
+    }
+
+    /// Makes the GES clip for one model clip.
+    fn place(&mut self, model: &Model, clip: &crate::model::Clip) -> Result<ges::Clip, String> {
+        {
             let source = &model.sources[clip.source];
             let asset = match self.assets.get(&source.uri) {
                 Some(a) => a.clone(),
@@ -168,19 +267,20 @@ impl Engine {
                     })?;
                 }
                 if !ges_clip.set_duration(gst::ClockTime::from_nseconds(clip.duration)) {
+                    let _ = self.layers[&clip.lane].remove_clip(&ges_clip);
                     return Err(format!(
                         "Cannot change the speed of {}. Is gstreamer1.0-plugins-bad installed?",
                         source.file_name()
                     ));
                 }
             }
+            Ok(ges_clip.upcast())
         }
-        self.timeline.commit_sync();
-        Ok(())
     }
 
     /// The finished video uses the size and frame rate of the first video clip.
-    fn set_video_format(&mut self, model: &Model) {
+    /// Returns true when the size changed.
+    fn set_video_format(&mut self, model: &Model) -> bool {
         let is_movie = |s: &&Source| s.video.is_some() && !s.image;
         let first_movie = model
             .clips()
@@ -205,10 +305,10 @@ impl Engine {
             })
         });
         if format == self.format {
-            return;
+            return false;
         }
         self.format = format;
-        let Some(f) = format else { return };
+        let Some(f) = format else { return true };
         // H.264 needs even sizes.
         let caps = gst::Caps::builder("video/x-raw")
             .field("width", (f.width.max(2) & !1) as i32)
@@ -220,6 +320,7 @@ impl Engine {
                 track.set_restriction_caps(&caps);
             }
         }
+        true
     }
 }
 

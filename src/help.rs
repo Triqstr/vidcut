@@ -57,7 +57,8 @@ Press Space, or click ▶. Playback keeps going after you cut, so you can listen
 <b>Move the red line</b>
 • Click or drag on the time ruler.
 • Left / Right arrow: back or forward 1 second.
-• Shift+Left / Shift+Right: a tiny step (about one frame).
+• Shift+Left / Shift+Right: a tiny step.
+• With no clip selected: comma / period step back or forward exactly one frame, Shift+comma / Shift+period one second. (Press Esc first to select nothing.)
 • Home: go to the start (or click ⏮). End: go to the end.
 
 <b>Zoom</b>
@@ -131,8 +132,9 @@ Drag a clip left or right. It snaps to the red line, the marks, the start of the
 
 <b>Exact placement</b>
 • P (<b>To red line</b>): move the selected clips so they start at the red line.
-• Comma / period: nudge one frame left or right.
-• Shift+comma / Shift+period: nudge one second.
+• Comma / period: nudge the selected clips one frame left or right.
+• Shift+comma / Shift+period: nudge them one second.
+With nothing selected, the same keys move the red line instead.
 
 Clips can't be moved on top of other clips; move or delete what's in the way first. A linked video's sound always moves with it.",
     },

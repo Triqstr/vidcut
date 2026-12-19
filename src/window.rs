@@ -51,6 +51,13 @@ struct Inner {
     bus_watch: OnceCell<gst::bus::BusWatchGuard>,
     /// After restarting the preview: where to go, and whether to play on.
     pending: Cell<Option<(Ns, bool)>>,
+    /// The preview is still getting ready after a seek or an edit. Changing
+    /// the timeline then can crash GStreamer, so edits wait for it.
+    settling: Cell<bool>,
+    /// Counts settles, so an old safety timeout doesn't end a newer one.
+    settle_count: Cell<u64>,
+    /// An edit is waiting to reach the preview.
+    resync: Cell<bool>,
     /// Where the project was last saved or opened from.
     project_path: RefCell<Option<PathBuf>>,
     /// Changed since the last save.
@@ -334,6 +341,9 @@ impl VidCutWindow {
                 scrub_from: Cell::new(None),
                 bus_watch: OnceCell::new(),
                 pending: Cell::new(None),
+                settling: Cell::new(false),
+                settle_count: Cell::new(0),
+                resync: Cell::new(false),
                 project_path: RefCell::new(None),
                 dirty: Cell::new(false),
                 closing: Cell::new(false),
@@ -1077,8 +1087,14 @@ impl VidCutWindow {
         self.nudge(seconds * SECOND as i64);
     }
 
+    /// Moves the selected clips; with nothing selected, moves the red line.
     fn nudge(&self, delta: i64) {
         let ids = self.selection();
+        if ids.is_empty() {
+            let t = self.inner.view.borrow().playhead as i64 + delta;
+            self.seek(t.max(0) as Ns);
+            return;
+        }
         if self.run_edit("Moved.", |m, _| m.move_clips(&ids, delta)) {
             self.show_selected_start();
         }
@@ -1290,6 +1306,25 @@ impl VidCutWindow {
     fn after_edit(&self) {
         let inner = &self.inner;
         self.set_dirty(true);
+        if inner.settling.get() && inner.started.get() && !inner.model.borrow().is_empty() {
+            // The preview is still busy with the last change (for example when
+            // a key is held down). Show the edit now; the preview catches up
+            // as soon as it is ready.
+            inner.resync.set(true);
+            {
+                let model = inner.model.borrow();
+                let mut view = inner.view.borrow_mut();
+                view.selection.retain(|&id| model.clip(id).is_some());
+                view.gap = None;
+                view.playhead = view.playhead.min(model.duration());
+            }
+            self.show_time();
+            self.resize_timeline();
+            self.update_actions();
+            inner.area.queue_draw();
+            return;
+        }
+        inner.resync.set(false);
         let was_playing = inner.playing.get();
         // Pause while the timeline changes; the change is applied before
         // playback carries on.
@@ -1328,6 +1363,7 @@ impl VidCutWindow {
             } else {
                 // First frame. Once it is ready (ASYNC_DONE), go to the red line.
                 inner.pending.set(Some((t, resume)));
+                self.start_settling();
                 let _ = inner.pipeline.set_state(gst::State::Paused);
                 inner.started.set(true);
             }
@@ -1401,14 +1437,15 @@ impl VidCutWindow {
                     .is_some_and(|c| !model.sources[c.source].image)
             }) || (view.selection.is_empty() && view.marked_range().is_some()),
         );
+        enable("to-playhead", selected);
+        // With nothing selected these move the red line instead.
         for name in [
-            "to-playhead",
             "nudge-left",
             "nudge-right",
             "nudge-left-big",
             "nudge-right-big",
         ] {
-            enable(name, selected);
+            enable(name, has);
         }
         enable("delete-range", view.marked_range().is_some());
         enable("undo", model.can_undo());
@@ -1516,6 +1553,7 @@ impl VidCutWindow {
             // Still restarting after an edit: go there once it is ready.
             inner.pending.set(Some((to, play)));
         } else if inner.started.get() {
+            self.start_settling();
             let _ = inner.pipeline.seek_simple(
                 gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
                 gst::ClockTime::from_nseconds(to),
@@ -1524,6 +1562,33 @@ impl VidCutWindow {
         self.show_time();
         self.keep_playhead_visible();
         inner.area.queue_draw();
+    }
+
+    /// The preview is getting ready; it says so with ASYNC_DONE. If that
+    /// never comes (for example after a playback error), stop waiting after
+    /// 2 seconds.
+    fn start_settling(&self) {
+        let inner = &self.inner;
+        inner.settling.set(true);
+        let n = inner.settle_count.get() + 1;
+        inner.settle_count.set(n);
+        let w = self.weak();
+        glib::timeout_add_local_once(Duration::from_secs(2), move || {
+            if let Some(this) = Self::from_weak(&w)
+                && this.inner.settle_count.get() == n
+                && this.inner.settling.get()
+            {
+                this.settled();
+            }
+        });
+    }
+
+    /// The preview is ready: apply any edit that was waiting.
+    fn settled(&self) {
+        self.inner.settling.set(false);
+        if self.inner.resync.get() {
+            self.after_edit();
+        }
     }
 
     fn seek_end(&self) {
@@ -1575,6 +1640,7 @@ impl VidCutWindow {
         use gst::MessageView;
         match msg.view() {
             MessageView::AsyncDone(_) => {
+                self.inner.settling.set(false);
                 if let Some((t, play)) = self.inner.pending.take() {
                     if t > 0 {
                         self.seek(t);
@@ -1582,6 +1648,9 @@ impl VidCutWindow {
                     if play {
                         let _ = self.inner.pipeline.set_state(gst::State::Playing);
                     }
+                }
+                if !self.inner.settling.get() {
+                    self.settled();
                 }
             }
             MessageView::Eos(_) => {

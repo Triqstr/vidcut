@@ -30,7 +30,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Zoom out / fit / in (Ctrl+wheel also zooms) | − ▢ + | - / 0 / + |
 | Move clips along the timeline (snaps to the red line, marks and other clips' edges) | drag them | |
 | Move the selected clips so they start at the red line | To red line | P |
-| Nudge the selected clips one frame / one second | | , and . / Shift+, and Shift+. |
+| Nudge the selected clips one frame / one second (with nothing selected, these keys move the red line) | | , and . / Shift+, and Shift+. |
 | Change how long a picture shows | drag its right edge | |
 | Speed up or slow down the selected clips (sound keeps its normal pitch) | Speed… | R |
 | Change the speed of a section on every track: mark it with I and O, select nothing, then | Speed… | R |
@@ -59,7 +59,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.7.0_amd64.deb
+    sudo apt install ./vidcut_0.7.1_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 
