@@ -1216,7 +1216,7 @@ checksum = "0d4a1f349e2ec5ca1ec3dcaa1baae4dac542a45b9d7ea1778f88ab1ed96e48c9"
 
 [[package]]
 name = "vidcut"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "gst-plugin-gtk4",
  "gstreamer",

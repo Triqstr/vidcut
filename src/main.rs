@@ -1,4 +1,5 @@
 mod engine;
+mod help;
 mod model;
 mod timeline_view;
 mod volume;

@@ -62,8 +62,8 @@ struct Inner {
 }
 
 /// Every action: name, shortcuts, what it does.
-type Handler = fn(&VidCutWindow);
-const ACTIONS: &[(&str, &[&str], Handler)] = &[
+pub(crate) type Handler = fn(&VidCutWindow);
+pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("import", &["<Control>i"], |w| w.choose_files()),
     ("open", &["<Control>o"], |w| w.open()),
     ("save", &["<Control>s"], |w| w.save(false)),
@@ -111,6 +111,9 @@ const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("back-small", &["<Shift>Left"], |w| w.step(-0.04)),
     ("forward-small", &["<Shift>Right"], |w| w.step(0.04)),
     ("clear", &["Escape"], |w| w.clear_selection()),
+    ("help", &["F1"], |w| {
+        crate::help::show(w.inner.window.upcast_ref(), 0)
+    }),
 ];
 
 impl VidCutWindow {
@@ -157,6 +160,7 @@ impl VidCutWindow {
             "Add MP4 video, MP3 audio or JPG/PNG/WebP pictures (Ctrl+I)",
         ));
         header.pack_start(&menu_button());
+        header.pack_start(&crate::help::menu_button());
         let export_button = text_button(
             "Export MP4…",
             "vc.export",
@@ -377,6 +381,15 @@ impl VidCutWindow {
                 ));
             }
         }
+        // Help ▸ topic: opens the help window at that topic.
+        let topic = gio::SimpleAction::new("help-topic", Some(glib::VariantTy::UINT32));
+        let w = self.weak();
+        topic.connect_activate(move |_, arg| {
+            if let (Some(this), Some(i)) = (Self::from_weak(&w), arg.and_then(|a| a.get::<u32>())) {
+                crate::help::show(this.inner.window.upcast_ref(), i as usize);
+            }
+        });
+        inner.actions.add_action(&topic);
         inner.window.insert_action_group("vc", Some(&inner.actions));
         inner.window.add_controller(shortcuts);
     }

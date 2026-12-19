@@ -1,0 +1,334 @@
+//! The Help menu: a how-to for every feature.
+//!
+//! Every action in the window's ACTIONS table must be listed in a topic's
+//! `actions` (a test checks it), so each new feature gets a how-to here.
+
+use gtk::prelude::*;
+
+pub struct Topic {
+    /// Short name for the Help menu and the help window's list.
+    pub title: &'static str,
+    /// The actions (from window.rs) this topic explains. Only the tests
+    /// read it: they check every action is explained somewhere.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub actions: &'static [&'static str],
+    /// The how-to, in Pango markup (<b>bold</b>; write &amp; for "&").
+    pub body: &'static str,
+}
+
+pub const TOPICS: &[Topic] = &[
+    Topic {
+        title: "Getting started",
+        actions: &["import"],
+        body: "<b>Bring in your files</b>
+1. Click <b>Import…</b> (or press Ctrl+I).
+2. Pick MP4 videos, MP3 sound files, or JPG, PNG or WebP pictures. You can pick several at once.
+3. Each file is added to the end of its track.
+
+You can also open files from your file manager with VidCut, or drag them onto it.
+
+<b>The three tracks</b>
+• <b>Video</b>: videos and pictures.
+• <b>Audio</b>: the sound that came with a video.
+• <b>MP3</b>: music, narration or other sound files.
+
+A video with its sound still attached says “(linked)”: picture and sound are cut, moved and deleted together.
+
+<b>The red line</b>
+The red line shows where you are. Cuts happen there, and playback starts there. Click the time ruler above the tracks to move it.",
+    },
+    Topic {
+        title: "Playing and moving around",
+        actions: &[
+            "play",
+            "home",
+            "end",
+            "back",
+            "forward",
+            "back-small",
+            "forward-small",
+            "zoom-in",
+            "zoom-out",
+            "zoom-fit",
+        ],
+        body: "<b>Play and pause</b>
+Press Space, or click ▶. Playback keeps going after you cut, so you can listen for the next place to cut.
+
+<b>Move the red line</b>
+• Click or drag on the time ruler.
+• Left / Right arrow: back or forward 1 second.
+• Shift+Left / Shift+Right: a tiny step (about one frame).
+• Home: go to the start (or click ⏮). End: go to the end.
+
+<b>Zoom</b>
+• + zooms in, - zooms out, 0 fits the whole edit in the window. The three buttons at the right of the toolbar do the same.
+• Ctrl+mouse wheel zooms; the mouse wheel alone scrolls sideways.",
+    },
+    Topic {
+        title: "Cutting and deleting",
+        actions: &["split", "delete", "ripple", "clear"],
+        body: "<b>Cut a clip in two</b>
+1. Move the red line to where you want the cut.
+2. Press S (or click <b>Cut</b>). If clips are selected, only those are cut; with nothing selected, every clip under the red line is cut.
+
+<b>Remove a section from the middle</b>
+1. Cut at the start of the section, then at its end.
+2. Click the piece in between to select it.
+3. Press Shift+Delete (<b>Delete + close</b>) to remove it and close up the space.
+   Or press Delete to remove it and leave empty space.
+
+<b>Selecting</b>
+• Click a clip to select it. Ctrl+click adds or removes more clips.
+• Press Esc to select nothing (and clear the marks).
+
+<b>Close one empty space</b>
+Click the empty space on a track (it turns highlighted), then press Delete.
+
+Tip: <b>Mark in / Mark out</b> is often quicker for removing a section from every track at once. See “Marking a range”.",
+    },
+    Topic {
+        title: "Separating sound from video",
+        actions: &["ungroup"],
+        body: "A video brings its own sound, linked to it. To work on them separately:
+
+1. Click the video to select it.
+2. Press U (or click <b>Ungroup</b>).
+3. The sound now sits on the Audio track on its own. Select either one and press Delete to remove it, or move it.
+
+This is how you replace a video's sound with music: separate it, delete the sound, and import an MP3.",
+    },
+    Topic {
+        title: "Marking a range",
+        actions: &["mark-in", "mark-out", "delete-range"],
+        body: "Marks let you work on the same stretch of time on every track at once.
+
+<b>Remove a section from everything</b>
+1. Move the red line to the start of the section and press I (<b>Mark in</b>).
+2. Move it to the end and press O (<b>Mark out</b>). The range is shaded.
+3. Press X (<b>Delete range</b>). The section is cut out of every track and the rest closes up.
+
+Marks are also used by <b>Speed…</b>: with nothing selected, it changes the speed of the marked range. Press Esc to clear the marks.",
+    },
+    Topic {
+        title: "Closing gaps",
+        actions: &["close-gaps"],
+        body: "Deleting clips can leave empty space.
+
+• Press G (or click <b>Close gaps</b>) to remove every stretch of time where all tracks are empty.
+• To close one space on one track only, click the empty space and press Delete.",
+    },
+    Topic {
+        title: "Moving clips",
+        actions: &[
+            "nudge-left",
+            "nudge-right",
+            "nudge-left-big",
+            "nudge-right-big",
+            "to-playhead",
+        ],
+        body: "<b>Drag</b>
+Drag a clip left or right. It snaps to the red line, the marks, the start of the timeline and the edges of other clips. All selected clips move together.
+
+<b>Exact placement</b>
+• P (<b>To red line</b>): move the selected clips so they start at the red line.
+• Comma / period: nudge one frame left or right.
+• Shift+comma / Shift+period: nudge one second.
+
+Clips can't be moved on top of other clips; move or delete what's in the way first. A linked video's sound always moves with it.",
+    },
+    Topic {
+        title: "Pictures",
+        actions: &[],
+        body: "<b>Add a picture</b>
+Use <b>Import…</b> and pick a JPG, PNG or WebP file. It goes on the Video track (shown in orange) and shows for 5 seconds.
+
+<b>Change how long it shows</b>
+Drag the picture's right edge (the cursor changes to ↔). Clips after it on the Video and Audio tracks move along, so picture and sound stay together.
+
+<b>Best size</b>
+Use the same size as your video, usually 1920×1080. A different shape gets black bars; a much smaller picture looks blurry.",
+    },
+    Topic {
+        title: "Changing speed",
+        actions: &["speed"],
+        body: "<b>Speed up or slow down clips</b>
+1. Select the clips.
+2. Press R (or click <b>Speed…</b>).
+3. Pick a speed (2× is twice as fast, 0.5× is half speed) and click <b>Apply</b>.
+
+<b>Change the speed of a section</b>
+1. Press Esc so nothing is selected.
+2. Mark the section with I and O.
+3. Press R and pick a speed. That stretch changes on every track.
+
+Voices keep their normal pitch. Clips after the change move to fit. Sped-up clips show their speed, for example “(2×)”.",
+    },
+    Topic {
+        title: "Groups",
+        actions: &["group-clips", "ungroup-clips"],
+        body: "Group clips so they are selected and moved together, for example the pieces left after cutting out a section.
+
+<b>Make a group</b>
+1. Click one clip, then Ctrl+click the others.
+2. Choose <b>Menu ▸ Group selected clips</b> (or press Ctrl+G).
+Grouped clips show “[Group 1]” and a coloured band along the bottom.
+
+<b>Use it</b>
+• Click any clip in the group and the whole group is selected; drag, nudge or <b>To red line</b> moves them all.
+• Alt+click picks just one clip of a group.
+• Cutting a grouped clip keeps both halves in the group.
+
+<b>Break it up</b>
+Select it and choose <b>Menu ▸ Break up group</b> (Ctrl+Shift+G).",
+    },
+    Topic {
+        title: "Volume",
+        actions: &["volume-ref", "match-volume", "volume"],
+        body: "<b>Make clips equally loud</b>
+1. Click the clip whose loudness is right. For a linked video, click its sound on the Audio track.
+2. Choose <b>Menu ▸ Use as volume reference</b>. It is marked ★.
+3. Select the clips to change (Ctrl+click for more).
+4. Choose <b>Menu ▸ Match volume to reference</b>.
+Each changed clip shows how much, for example “(+6.0 dB)”, and its waveform grows or shrinks.
+
+VidCut ignores pauses and silence when measuring, and won't raise a clip so far that its loudest part distorts (the status line tells you if that happened).
+
+<b>Set a volume by hand</b>
+Select clips and choose <b>Menu ▸ Volume…</b> (or press V). Drag the slider, tick <b>Mute</b> for no sound, or click <b>Normal</b> to reset.",
+    },
+    Topic {
+        title: "Undo and redo",
+        actions: &["undo", "redo"],
+        body: "Every edit can be undone.
+
+• Undo: Ctrl+Z, or the ↶ arrow at the top right.
+• Redo: Ctrl+Shift+Z or Ctrl+Y, or the ↷ arrow.",
+    },
+    Topic {
+        title: "Saving and exporting",
+        actions: &["save", "save-as", "open", "export"],
+        body: "<b>Save your work</b>
+• <b>Save</b> (Ctrl+S) stores your edit as a .vidcut project, so you can come back to it. Ctrl+Shift+S saves a copy under a new name.
+• <b>Open…</b> (Ctrl+O) opens a saved project.
+A project remembers where your video and sound files are: keep them, because it doesn't copy them. If you move them, keep them in the same folder as the project.
+A • in the window title means there are unsaved changes.
+
+<b>Make the finished video</b>
+1. Click <b>Export MP4…</b> (or press Ctrl+E).
+2. Choose a name and folder.
+3. Wait for the progress window to finish. You can cancel it.
+The video uses the size of your first video clip.",
+    },
+    Topic {
+        title: "Using Help",
+        actions: &["help"],
+        body: "Press F1 or click <b>Help</b> at the top to open these how-tos. Pick a topic in the list on the left.
+
+Hover the mouse over any button to see what it does and its key.",
+    },
+];
+
+/// Opens the help window at a topic (by index into `TOPICS`).
+pub fn show(parent: &gtk::Window, topic: usize) {
+    let stack = gtk::Stack::new();
+    stack.set_transition_type(gtk::StackTransitionType::None);
+    for (i, t) in TOPICS.iter().enumerate() {
+        let label = gtk::Label::builder()
+            .use_markup(true)
+            .label(format!(
+                "<span size='large'><b>{}</b></span>\n\n{}",
+                t.title, t.body
+            ))
+            .wrap(true)
+            .xalign(0.0)
+            .yalign(0.0)
+            .selectable(true)
+            .margin_top(18)
+            .margin_bottom(18)
+            .margin_start(18)
+            .margin_end(18)
+            .build();
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&label)
+            .hexpand(true)
+            .build();
+        stack.add_titled(&scroll, Some(&i.to_string()), t.title);
+    }
+    stack.set_visible_child_name(&topic.min(TOPICS.len() - 1).to_string());
+    let sidebar = gtk::StackSidebar::builder()
+        .stack(&stack)
+        .width_request(210)
+        .build();
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    content.append(&sidebar);
+    content.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    content.append(&stack);
+    let window = gtk::Window::builder()
+        .title("VidCut Help")
+        .transient_for(parent)
+        .default_width(820)
+        .default_height(560)
+        .child(&content)
+        .build();
+    let close = gtk::EventControllerKey::new();
+    let w = window.clone();
+    close.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk::gdk::Key::Escape {
+            w.close();
+            gtk::glib::Propagation::Stop
+        } else {
+            gtk::glib::Propagation::Proceed
+        }
+    });
+    window.add_controller(close);
+    window.present();
+}
+
+/// The Help drop-down: one entry per topic.
+pub fn menu_button() -> gtk::MenuButton {
+    let menu = gtk::gio::Menu::new();
+    for (i, t) in TOPICS.iter().enumerate() {
+        let item = gtk::gio::MenuItem::new(Some(t.title), None);
+        item.set_action_and_target_value(Some("vc.help-topic"), Some(&(i as u32).to_variant()));
+        menu.append_item(&item);
+    }
+    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    gtk::MenuButton::builder()
+        .label("Help")
+        .always_show_arrow(true)
+        .popover(&popover)
+        .tooltip_text("How to use each feature (F1)")
+        .focusable(false)
+        .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_action_has_a_how_to() {
+        let covered: Vec<&str> = TOPICS
+            .iter()
+            .flat_map(|t| t.actions.iter().copied())
+            .collect();
+        for &(name, _, _) in crate::window::ACTIONS {
+            assert!(
+                covered.contains(&name),
+                "action \"{name}\" has no how-to in help.rs: add it to a topic"
+            );
+        }
+    }
+
+    #[test]
+    fn help_text_is_valid_markup() {
+        for t in TOPICS {
+            assert!(
+                gtk::pango::parse_markup(t.body, '\0').is_ok(),
+                "bad markup in \"{}\"",
+                t.title
+            );
+        }
+    }
+}
