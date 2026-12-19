@@ -34,6 +34,9 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Change how long a picture shows | drag its right edge | |
 | Speed up or slow down the selected clips (sound keeps its normal pitch) | Speed… | R |
 | Change the speed of a section on every track: mark it with I and O, select nothing, then | Speed… | R |
+| Group the selected clips so they are selected and moved together (a coloured band shows the group) | Menu ▸ Group selected clips | Ctrl+G |
+| Break up the group the selected clips are in | Menu ▸ Break up group | Ctrl+Shift+G |
+| Select one clip of a group on its own | Alt+click it | |
 | Clear selection and marks | | Esc |
 
 ## Saving and exporting
@@ -52,7 +55,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.4.1_amd64.deb
+    sudo apt install ./vidcut_0.5.0_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 

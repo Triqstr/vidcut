@@ -71,6 +71,10 @@ const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("play", &["space"], |w| w.toggle_play()),
     ("split", &["s"], |w| w.split()),
     ("ungroup", &["u"], |w| w.ungroup()),
+    ("group-clips", &["<Control>g"], |w| w.group_clips()),
+    ("ungroup-clips", &["<Control><Shift>g"], |w| {
+        w.ungroup_clips()
+    }),
     ("delete", &["Delete", "BackSpace"], |w| w.delete()),
     ("ripple", &["<Shift>Delete", "<Shift>BackSpace"], |w| {
         w.ripple_delete()
@@ -148,6 +152,7 @@ impl VidCutWindow {
             "vc.import",
             "Add MP4 video, MP3 audio or JPG/PNG/WebP pictures (Ctrl+I)",
         ));
+        header.pack_start(&menu_button());
         let export_button = text_button(
             "Export MP4…",
             "vc.export",
@@ -410,10 +415,10 @@ impl VidCutWindow {
             let Some(this) = Self::from_weak(&w) else {
                 return;
             };
-            let ctrl = g
-                .current_event_state()
-                .contains(gdk::ModifierType::CONTROL_MASK);
-            this.on_click(x, y, ctrl);
+            let state = g.current_event_state();
+            let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+            let alt = state.contains(gdk::ModifierType::ALT_MASK);
+            this.on_click(x, y, ctrl, alt);
         });
         inner.area.add_controller(click);
 
@@ -442,7 +447,7 @@ impl VidCutWindow {
                 let ids = if view.selection.contains(&id) {
                     view.selection.clone()
                 } else {
-                    vec![id]
+                    inner.model.borrow().with_groups(&[id])
                 };
                 view.moving = Some((ids, 0));
             }
@@ -811,6 +816,28 @@ impl VidCutWindow {
         );
     }
 
+    fn group_clips(&self) {
+        let ids = self.selection();
+        let mut grouped = Vec::new();
+        if self.run_edit(
+            "Grouped. Clicking any of these clips now selects them all, so they move together. \
+             Alt+click picks just one.",
+            |m, _| m.group(&ids).map(|g| grouped = g),
+        ) {
+            self.inner.view.borrow_mut().selection = grouped;
+            self.update_actions();
+            self.inner.area.queue_draw();
+        }
+    }
+
+    fn ungroup_clips(&self) {
+        let ids = self.selection();
+        self.run_edit(
+            "Group broken up. Each clip can be moved on its own again.",
+            |m, _| m.ungroup_clips(&ids),
+        );
+    }
+
     fn delete(&self) {
         let gap = self.inner.view.borrow().gap;
         if let Some((lane, a, _)) = gap {
@@ -1146,6 +1173,8 @@ impl VidCutWindow {
         }
         enable("export", has && inner.export.borrow().is_none());
         enable("ungroup", linked);
+        enable("group-clips", model.can_group(&view.selection));
+        enable("ungroup-clips", model.in_group(&view.selection));
         enable("delete", selected || view.gap.is_some());
         enable("ripple", selected);
         enable(
@@ -1170,7 +1199,9 @@ impl VidCutWindow {
         enable("redo", model.can_redo());
     }
 
-    fn on_click(&self, x: f64, y: f64, ctrl: bool) {
+    /// Click picks a clip and the rest of its group; Ctrl+click adds or
+    /// removes them; Alt+click picks one clip on its own, even in a group.
+    fn on_click(&self, x: f64, y: f64, ctrl: bool, alt: bool) {
         let hit = tv::hit(&self.inner.model.borrow(), &self.inner.view.borrow(), x, y);
         match hit {
             Hit::Ruler(t) => {
@@ -1178,16 +1209,25 @@ impl VidCutWindow {
                 return;
             }
             Hit::Clip(id) => {
+                let ids = if alt {
+                    vec![id]
+                } else {
+                    self.inner.model.borrow().with_groups(&[id])
+                };
                 let mut view = self.inner.view.borrow_mut();
                 view.gap = None;
                 if ctrl {
-                    if let Some(i) = view.selection.iter().position(|&s| s == id) {
-                        view.selection.remove(i);
+                    if view.selection.contains(&id) {
+                        view.selection.retain(|s| !ids.contains(s));
                     } else {
-                        view.selection.push(id);
+                        for i in ids {
+                            if !view.selection.contains(&i) {
+                                view.selection.push(i);
+                            }
+                        }
                     }
                 } else {
-                    view.selection = vec![id];
+                    view.selection = ids;
                 }
             }
             Hit::Empty(lane, t) => {
@@ -1426,6 +1466,37 @@ impl VidCutWindow {
             .build()
             .show(Some(&self.inner.window));
     }
+}
+
+/// The drop-down menu for commands that have no button of their own.
+/// It scrolls when it is taller than the window.
+fn menu_button() -> gtk::MenuButton {
+    let item = |label: &str, action: &str, accel: &str| {
+        let item = gio::MenuItem::new(Some(label), Some(action));
+        item.set_attribute_value("accel", Some(&accel.to_variant()));
+        item
+    };
+    let groups = gio::Menu::new();
+    groups.append_item(&item(
+        "Group selected clips",
+        "vc.group-clips",
+        "<Control>g",
+    ));
+    groups.append_item(&item(
+        "Break up group",
+        "vc.ungroup-clips",
+        "<Control><Shift>g",
+    ));
+    let menu = gio::Menu::new();
+    menu.append_section(Some("Groups"), &groups);
+    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    gtk::MenuButton::builder()
+        .label("Menu")
+        .always_show_arrow(true)
+        .popover(&popover)
+        .tooltip_text("More commands")
+        .focusable(false)
+        .build()
 }
 
 fn text_button(label: &str, action: &str, tip: &str) -> gtk::Button {

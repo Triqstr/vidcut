@@ -330,6 +330,12 @@ pub fn draw(cr: &cairo::Context, width: f64, height: f64, model: &Model, v: &Vie
     cr.fill().ok();
 }
 
+/// Colour of a group's band; groups after the sixth reuse the colours.
+fn group_color(group: u64) -> u32 {
+    const COLORS: [u32; 6] = [0xffd84d, 0x5ce1e6, 0xff6fb5, 0x9be564, 0xb48cff, 0xff9f43];
+    COLORS[(group as usize + COLORS.len() - 1) % COLORS.len()]
+}
+
 fn draw_clip(
     cr: &cairo::Context,
     model: &Model,
@@ -371,6 +377,13 @@ fn draw_clip(
     }
     cr.stroke().ok();
 
+    // Grouped clips get a coloured band along the bottom, one colour per group.
+    if let Some(g) = clip.group {
+        rgb(cr, group_color(g), 1.0);
+        cr.rectangle(x0 + 2.5, y + h - 6.0, (w - 4.0).max(1.0), 4.0);
+        cr.fill().ok();
+    }
+
     // Waveform for sound lanes.
     if lane != Lane::Video
         && let Some(peaks) = v.peaks.get(&clip.source)
@@ -400,7 +413,10 @@ fn draw_clip(
     cr.save().ok();
     cr.rectangle(x0, y, w, h);
     cr.clip();
-    let mut name = model.sources[clip.source].file_name();
+    let mut name = match clip.group {
+        Some(g) => format!("[Group {g}]  {}", model.sources[clip.source].file_name()),
+        None => model.sources[clip.source].file_name(),
+    };
     if clip.linked {
         name.push_str("  (linked)");
     }

@@ -93,6 +93,9 @@ pub struct Clip {
     /// Playback speed: 2.0 plays twice as fast (and takes half as long).
     #[serde(default = "normal_speed")]
     pub speed: f64,
+    /// Clips in the same group are selected and moved together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
 }
 
 fn normal_speed() -> f64 {
@@ -165,6 +168,16 @@ impl State {
     fn sort(&mut self) {
         self.clips.sort_by_key(|c| (c.start, c.id));
     }
+
+    /// A group needs at least two clips; a clip left on its own leaves it.
+    fn drop_lone_groups(&mut self) {
+        let groups: Vec<Option<u64>> = self.clips.iter().map(|c| c.group).collect();
+        for c in &mut self.clips {
+            if c.group.is_some() && groups.iter().filter(|&&g| g == c.group).count() < 2 {
+                c.group = None;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -231,6 +244,7 @@ impl Model {
     fn edit<T>(&mut self, f: impl FnOnce(&mut State) -> EditResult<T>) -> EditResult<T> {
         let mut next = self.state.clone();
         let out = f(&mut next)?;
+        next.drop_lone_groups();
         if !next.is_valid() {
             return Err("That would make clips overlap.".into());
         }
@@ -273,6 +287,7 @@ impl Model {
                 start,
                 inpoint: 0,
                 speed: 1.0,
+                group: None,
                 duration: if src.image {
                     IMAGE_DEFAULT
                 } else {
@@ -376,6 +391,66 @@ impl Model {
                 if let Some(gap) = gap_in(s, c.lane, c.start) {
                     shift_after(s, c.lane, gap)?;
                 }
+            }
+            Ok(())
+        })
+    }
+
+    /// The clips that go with `ids`: each clip plus every clip in its group.
+    pub fn with_groups(&self, ids: &[u64]) -> Vec<u64> {
+        let groups: Vec<u64> = ids
+            .iter()
+            .filter_map(|&id| self.clip(id).and_then(|c| c.group))
+            .collect();
+        let mut out: Vec<u64> = ids.to_vec();
+        for c in &self.state.clips {
+            if c.group.is_some_and(|g| groups.contains(&g)) && !out.contains(&c.id) {
+                out.push(c.id);
+            }
+        }
+        out
+    }
+
+    /// True when the selection holds two or more clips that are not already
+    /// one group.
+    pub fn can_group(&self, ids: &[u64]) -> bool {
+        let ids = self.with_groups(ids);
+        let clips: Vec<&Clip> = ids.iter().filter_map(|&id| self.clip(id)).collect();
+        clips.len() >= 2
+            && !(clips[0].group.is_some() && clips.iter().all(|c| c.group == clips[0].group))
+    }
+
+    /// True when any selected clip is in a group.
+    pub fn in_group(&self, ids: &[u64]) -> bool {
+        ids.iter()
+            .any(|&id| self.clip(id).is_some_and(|c| c.group.is_some()))
+    }
+
+    /// Joins the selected clips (and the groups they are in) into one group,
+    /// so they are selected and moved together. Returns the group's clips.
+    pub fn group(&mut self, ids: &[u64]) -> EditResult<Vec<u64>> {
+        if !self.can_group(ids) {
+            return Err("Select two or more clips to group (Ctrl+click adds a clip).".into());
+        }
+        let ids = self.with_groups(ids);
+        self.edit(|s| {
+            let group = s.clips.iter().filter_map(|c| c.group).max().unwrap_or(0) + 1;
+            for c in s.clips.iter_mut().filter(|c| ids.contains(&c.id)) {
+                c.group = Some(group);
+            }
+            Ok(ids.clone())
+        })
+    }
+
+    /// Breaks up the groups the selected clips are in.
+    pub fn ungroup_clips(&mut self, ids: &[u64]) -> EditResult<()> {
+        if !self.in_group(ids) {
+            return Err("The selected clips are not in a group.".into());
+        }
+        let ids = self.with_groups(ids);
+        self.edit(|s| {
+            for c in s.clips.iter_mut().filter(|c| ids.contains(&c.id)) {
+                c.group = None;
             }
             Ok(())
         })
@@ -1026,6 +1101,72 @@ mod tests {
         assert!(!m.can_redo());
         assert!(m.undo() && m.undo() && !m.undo());
         assert!(m.is_empty());
+    }
+
+    /// 10 s video cut at 3 s and 6 s, middle piece deleted: pieces at 0-3 and 6-10.
+    fn two_pieces() -> (Model, u64, u64) {
+        let (mut m, id) = one_video();
+        let right = m.split(&[id], 6 * S).unwrap()[0];
+        let middle = m.split(&[id], 3 * S).unwrap()[0];
+        m.delete(&[middle]).unwrap();
+        (m, id, right)
+    }
+
+    #[test]
+    fn grouped_clips_move_together() {
+        let (mut m, left, right) = two_pieces();
+        assert!(!m.can_group(&[left]), "one clip is not a group");
+        assert!(m.can_group(&[left, right]));
+        let members = m.group(&[left, right]).unwrap();
+        assert_eq!(members.len(), 2);
+        assert!(!m.can_group(&[left, right]), "already one group");
+        // Picking one clip brings the whole group.
+        let picked = m.with_groups(&[right]);
+        assert!(picked.contains(&left) && picked.contains(&right));
+        m.move_clips(&picked, 2 * S as i64).unwrap();
+        assert_eq!(spans(&m, Lane::Video), vec![(2, 5), (8, 12)]);
+        assert_eq!(spans(&m, Lane::Audio), vec![(2, 5), (8, 12)]);
+        // Undo goes back to before the move, then before the group.
+        assert!(m.undo());
+        assert!(m.in_group(&[left]));
+        assert!(m.undo());
+        assert!(!m.in_group(&[left]));
+    }
+
+    #[test]
+    fn groups_survive_cuts_and_break_up() {
+        let (mut m, left, right) = two_pieces();
+        let g = m.group(&[left, right]).unwrap();
+        // Separating the sound and cutting keep every piece in the group.
+        m.ungroup(&g).unwrap();
+        let cut = m.split(&m.with_groups(&[right]), 8 * S).unwrap();
+        let all = m.with_groups(&[left]);
+        assert_eq!(all.len(), 2 * 3, "3 video and 3 sound pieces");
+        assert!(all.contains(&cut[0]));
+        // Grouping a clip with another group joins them into one.
+        let src = m.add_source(source("b.mp3", 4, false, true));
+        let song = m.append(src).unwrap();
+        m.group(&[song, left]).unwrap();
+        assert_eq!(m.with_groups(&[song]).len(), 7);
+        // Breaking up the group frees every clip in it.
+        m.ungroup_clips(&[song]).unwrap();
+        assert!(!m.in_group(&all));
+        assert!(m.ungroup_clips(&[song]).is_err());
+    }
+
+    #[test]
+    fn last_clip_of_a_group_leaves_it() {
+        let (mut m, left, right) = two_pieces();
+        m.group(&[left, right]).unwrap();
+        m.delete(&[right]).unwrap();
+        assert!(!m.in_group(&[left]));
+        // Groups are saved in the project file and come back.
+        let (mut m, left, right) = two_pieces();
+        m.group(&[left, right]).unwrap();
+        let json = serde_json::to_string(&m.to_file()).unwrap();
+        let back: ProjectFile = serde_json::from_str(&json).unwrap();
+        let m2 = Model::from_file(&back, m.sources.clone()).unwrap();
+        assert_eq!(m2.with_groups(&[left]).len(), 2);
     }
 
     #[test]
