@@ -532,7 +532,14 @@ impl Drop for Export {
 
 /// Reads a file's sound: peaks and loudness, `BLOCKS_PER_SECOND` blocks a second.
 /// Slow for long files: run it off the main thread.
+/// Set while the preview plays. Reading waveforms then waits, so it doesn't
+/// take the computer's time from playback (which made the start skip).
+pub static PLAYBACK_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn waveform(uri: &str) -> Result<Waveform, String> {
+    // One file at a time, so several imports don't all decode at once.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     const RATE: u32 = 8000;
     let per_peak = (RATE / BLOCKS_PER_SECOND) as usize;
 
@@ -545,7 +552,7 @@ pub fn waveform(uri: &str) -> Result<Waveform, String> {
         .map_err(|e| e.to_string())?;
     let bin = gst::parse::bin_from_description(
         &format!(
-            "audioconvert ! audioresample ! audio/x-raw,format=F32LE,channels=1,rate={RATE} ! appsink name=sink sync=false"
+            "audioconvert ! audioresample ! audio/x-raw,format=F32LE,channels=1,rate={RATE} ! appsink name=sink sync=false max-buffers=8"
         ),
         true,
     )
@@ -590,6 +597,11 @@ pub fn waveform(uri: &str) -> Result<Waveform, String> {
     let mut wave = Waveform::default();
     let (mut current, mut power, mut count) = (0f32, 0f64, 0usize);
     let result = loop {
+        // While the preview plays, wait (the small appsink queue makes the
+        // decoder wait too).
+        while PLAYBACK_BUSY.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(200)) {
             let Some(buffer) = sample.buffer() else {
                 continue;
