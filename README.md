@@ -1,5 +1,10 @@
 # VidCut
 
+> **Alpha.** The main editing features work, but VidCut is young, changes often
+> and has had few users, so expect bugs. Keep copies of your `.vidcut` project
+> files, and watch your exported MP4 all the way through before you delete
+> anything you used to make it.
+
 A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 ## What it does
@@ -95,3 +100,41 @@ Build the .deb package (needs `sudo apt install dpkg-dev`):
     ./packaging/build-deb.sh
 
 The package lands in `target/`.
+
+## Project status
+
+VidCut is in **alpha**. That means:
+
+- The features listed above work, but only a few people (mostly the author)
+  have used it, so there are probably bugs no one has found yet.
+- New features are added often, and things may still change.
+- Version numbers start with **0** (for example 0.10.0) until VidCut reaches
+  1.0. Before 1.0, an update may change how things work.
+
+Goals before 1.0:
+
+1. Other people have installed and used it on their own computers without
+   serious problems.
+2. The `.vidcut` project format is settled, and every update can open project
+   files saved by older versions.
+3. Cover boxes stay in step with the video when you delete a range or close up
+   space (today they keep their place in time and may need moving by hand).
+4. A long stretch of real use with no freezes or crashes.
+
+**Backing up your work.** VidCut never changes your video, sound or picture
+files; it only reads them. Your edit lives in the `.vidcut` project file, which
+is saved automatically, so copy it somewhere safe (or use Ctrl+Shift+S to save
+a copy under a new name) before a big change. A project that was never saved is
+kept in `~/.local/share/vidcut/unsaved.vidcut`. Keep the original media files
+too, because the project file only points to them.
+
+**Reporting bugs.** Please open an issue on GitHub Issues for
+[Triqstr/vidcut](https://github.com/Triqstr/vidcut/issues). Say what you did,
+what you expected and what happened, and give the VidCut version
+(`apt policy vidcut` shows it).
+
+## How this was made
+
+I am not a programmer by background. The code was written with the help of an
+AI assistant (Claude, by Anthropic). I direct the design and test each version.
+Bug reports and code reviews are welcome.
