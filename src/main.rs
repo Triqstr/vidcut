@@ -30,7 +30,9 @@ fn main() -> glib::ExitCode {
         .build();
 
     app.connect_activate(|app| {
-        window::VidCutWindow::new(app).present();
+        let win = window::VidCutWindow::new(app);
+        win.present();
+        win.offer_recovery();
     });
     // `vidcut clip.mp4 song.mp3` or "Open with VidCut" imports the files.
     app.connect_open(|app, files, _hint| {

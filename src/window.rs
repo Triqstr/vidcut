@@ -69,6 +69,8 @@ struct Inner {
     dirty: Cell<bool>,
     /// The user chose to close without saving.
     closing: Cell<bool>,
+    /// Counts changes, so only the last one's automatic save runs.
+    autosave_count: Cell<u64>,
     /// The export in progress, with its progress window.
     export: RefCell<Option<files::Exporting>>,
 }
@@ -368,6 +370,7 @@ impl VidCutWindow {
                 project_path: RefCell::new(None),
                 dirty: Cell::new(false),
                 closing: Cell::new(false),
+                autosave_count: Cell::new(0),
                 export: RefCell::new(None),
             }),
         };
@@ -691,6 +694,8 @@ impl VidCutWindow {
             let Some(this) = keep_alive.borrow().clone() else {
                 return glib::Propagation::Proceed;
             };
+            // A saved project: save the last changes and close.
+            this.autosave();
             if this.inner.dirty.get() && !this.inner.closing.get() {
                 this.confirm_discard("Close without saving?", "Close without saving", |w| {
                     w.inner.closing.set(true);
@@ -1576,6 +1581,7 @@ impl VidCutWindow {
     fn set_playing(&self, playing: bool) {
         let inner = &self.inner;
         inner.playing.set(playing);
+        engine::PLAYBACK_BUSY.store(playing, std::sync::atomic::Ordering::Relaxed);
         let (icon, tip) = if playing {
             ("media-playback-pause-symbolic", "Pause (Space)")
         } else {

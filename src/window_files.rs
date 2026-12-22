@@ -13,6 +13,9 @@ use crate::model::{Model, ProjectFile};
 
 const PROJECT_EXT: &str = "vidcut";
 
+/// How long after the last change automatic saving happens.
+const AUTOSAVE_DELAY: Duration = Duration::from_secs(2);
+
 /// An export in progress and its progress window.
 pub struct Exporting {
     export: Export,
@@ -26,6 +29,97 @@ impl VidCutWindow {
     pub(super) fn set_dirty(&self, dirty: bool) {
         self.inner.dirty.set(dirty);
         self.update_title();
+        if dirty {
+            self.schedule_autosave();
+        }
+    }
+
+    // ----- Automatic saving -----
+
+    /// Where an edit that was never saved is kept, in case VidCut is closed
+    /// by accident or the computer stops.
+    fn recovery_path() -> PathBuf {
+        glib::user_data_dir().join("vidcut").join("unsaved.vidcut")
+    }
+
+    fn forget_recovery() {
+        let _ = std::fs::remove_file(Self::recovery_path());
+    }
+
+    /// Saves 2 seconds after the last change: a saved project into its own
+    /// file, a project that was never saved into a recovery copy.
+    fn schedule_autosave(&self) {
+        let n = self.inner.autosave_count.get() + 1;
+        self.inner.autosave_count.set(n);
+        let w = self.weak();
+        glib::timeout_add_local_once(AUTOSAVE_DELAY, move || {
+            if let Some(this) = Self::from_weak(&w)
+                && this.inner.autosave_count.get() == n
+            {
+                this.autosave();
+            }
+        });
+    }
+
+    pub(super) fn autosave(&self) {
+        if !self.inner.dirty.get() || self.inner.closing.get() {
+            return;
+        }
+        let path = self.inner.project_path.borrow().clone();
+        match path {
+            Some(path) => {
+                if self.write_project(&path).is_ok() {
+                    self.set_dirty(false);
+                }
+            }
+            None => {
+                let path = Self::recovery_path();
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Err(e) = self.write_project(&path) {
+                    eprintln!("vidcut: could not keep a recovery copy: {e}");
+                }
+            }
+        }
+    }
+
+    /// At start: if an unsaved project was left behind, offer to bring it back.
+    pub fn offer_recovery(&self) {
+        let path = Self::recovery_path();
+        if !path.exists() {
+            return;
+        }
+        let dialog = gtk::AlertDialog::builder()
+            .message("Restore your unsaved project?")
+            .detail(
+                "VidCut closed last time with a project that was never saved. \
+                 You can bring it back and save it now.",
+            )
+            .buttons(["Throw it away", "Restore"])
+            .cancel_button(0)
+            .default_button(1)
+            .modal(true)
+            .build();
+        let w = self.weak();
+        dialog.choose(
+            Some(&self.inner.window),
+            None::<&gio::Cancellable>,
+            move |answer| {
+                let Some(this) = Self::from_weak(&w) else {
+                    return;
+                };
+                if answer == Ok(1) {
+                    this.open_path(&path);
+                    // It is still unsaved: Save asks for a name.
+                    *this.inner.project_path.borrow_mut() = None;
+                    this.set_dirty(true);
+                    this.set_status("Unsaved project restored. Press Ctrl+S to save it.");
+                } else {
+                    Self::forget_recovery();
+                }
+            },
+        );
     }
 
     fn update_title(&self) {
@@ -44,13 +138,15 @@ impl VidCutWindow {
     }
 
     /// Asks before throwing away unsaved changes; runs `then` if the user agrees.
+    /// Asks what to do with unsaved changes: Save (then go on), go on
+    /// without saving, or Cancel.
     pub(super) fn confirm_discard(&self, question: &str, button: &str, then: fn(&VidCutWindow)) {
         let dialog = gtk::AlertDialog::builder()
             .message(question)
-            .detail("Your changes since the last save will be lost.")
-            .buttons(["Cancel", button])
+            .detail("This project has changes that are not saved yet.")
+            .buttons(["Cancel", button, "Save"])
             .cancel_button(0)
-            .default_button(0)
+            .default_button(2)
             .modal(true)
             .build();
         let w = self.weak();
@@ -58,10 +154,16 @@ impl VidCutWindow {
             Some(&self.inner.window),
             None::<&gio::Cancellable>,
             move |answer| {
-                if answer == Ok(1)
-                    && let Some(this) = Self::from_weak(&w)
-                {
-                    then(&this);
+                let Some(this) = Self::from_weak(&w) else {
+                    return;
+                };
+                match answer {
+                    Ok(1) => {
+                        Self::forget_recovery();
+                        then(&this);
+                    }
+                    Ok(2) => this.save_then(false, Some(then)),
+                    _ => {}
                 }
             },
         );
@@ -79,9 +181,20 @@ impl VidCutWindow {
     // ----- Save -----
 
     pub(super) fn save(&self, choose_name: bool) {
+        self.save_then(choose_name, None);
+    }
+
+    /// Saves, asking for a name if needed, then runs `then` if it worked.
+    fn save_then(&self, choose_name: bool, then: Option<fn(&VidCutWindow)>) {
         let current = self.inner.project_path.borrow().clone();
         match current {
-            Some(path) if !choose_name => self.save_to(&path),
+            Some(path) if !choose_name => {
+                if self.save_to(&path)
+                    && let Some(then) = then
+                {
+                    then(self);
+                }
+            }
             _ => {
                 let (filters, filter) = Self::project_filters();
                 let name = current
@@ -108,7 +221,11 @@ impl VidCutWindow {
                             if path.extension().is_none() {
                                 path.set_extension(PROJECT_EXT);
                             }
-                            this.save_to(&path);
+                            if this.save_to(&path)
+                                && let Some(then) = then
+                            {
+                                then(&this);
+                            }
                         }
                     },
                 );
@@ -116,18 +233,32 @@ impl VidCutWindow {
         }
     }
 
-    fn save_to(&self, path: &Path) {
+    fn write_project(&self, path: &Path) -> Result<(), String> {
         let file = self.inner.model.borrow().to_file();
-        let result = serde_json::to_string_pretty(&file)
-            .map_err(|e| e.to_string())
-            .and_then(|json| std::fs::write(path, json + "\n").map_err(|e| e.to_string()));
-        match result {
+        let json = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+        // Write a new file and then swap it in, so a crash mid-save can't
+        // leave a half-written project.
+        let tmp = path.with_extension("vidcut-saving");
+        std::fs::write(&tmp, json + "\n").map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
+    fn save_to(&self, path: &Path) -> bool {
+        match self.write_project(path) {
             Ok(()) => {
                 *self.inner.project_path.borrow_mut() = Some(path.to_path_buf());
                 self.set_dirty(false);
-                self.set_status(&format!("Saved {}.", path.display()));
+                Self::forget_recovery();
+                self.set_status(&format!(
+                    "Saved {}. From now on changes are saved automatically.",
+                    path.display()
+                ));
+                true
             }
-            Err(e) => self.show_error("Could not save the project", &e),
+            Err(e) => {
+                self.show_error("Could not save the project", &e);
+                false
+            }
         }
     }
 

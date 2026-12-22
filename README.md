@@ -49,6 +49,12 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 - **Save** (Ctrl+S) writes a small `.vidcut` project file that lists your
   video and audio files and the edit. Ctrl+Shift+S saves a copy under a new name.
+- After the first save, every change is **saved automatically** about 2 seconds
+  later and when you close. A project that was never saved is kept in a safe
+  copy (`~/.local/share/vidcut/unsaved.vidcut`); if VidCut closes unexpectedly,
+  it offers to restore it at the next start.
+- Closing or opening another project with unsaved changes asks: Save, Close
+  without saving, or Cancel.
 - **Open…** (Ctrl+O) reopens a project. If you moved the video files, put them
   next to the project file and VidCut finds them there. `vidcut myedit.vidcut`
   also opens a project.
@@ -61,7 +67,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.9.0_amd64.deb
+    sudo apt install ./vidcut_0.10.0_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 

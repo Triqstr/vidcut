@@ -254,7 +254,11 @@ A box only appears on the picture while the red line is inside its time. Boxes a
 • <b>Save</b> (Ctrl+S) stores your edit as a .vidcut project, so you can come back to it. Ctrl+Shift+S saves a copy under a new name.
 • <b>Open…</b> (Ctrl+O) opens a saved project.
 A project remembers where your video and sound files are: keep them, because it doesn't copy them. If you move them, keep them in the same folder as the project.
-A • in the window title means there are unsaved changes.
+<b>Automatic saving</b>
+Once a project has been saved, every change is saved into it automatically about 2 seconds later, and again when you close VidCut. (Ctrl+Z still undoes changes while VidCut is open.)
+A project that was never saved is kept in a safe copy instead. If VidCut is closed by accident or the computer stops, VidCut offers to restore it next time you start it.
+When you close or open another project with unsaved changes, VidCut asks: <b>Save</b>, <b>Close without saving</b>, or <b>Cancel</b>.
+A • in the window title means there are changes not saved yet.
 
 <b>Make the finished video</b>
 1. Click <b>Export MP4…</b> (or press Ctrl+E).
