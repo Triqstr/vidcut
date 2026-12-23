@@ -73,7 +73,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.11.0_amd64.deb
+    sudo apt install ./vidcut_0.11.1_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 
@@ -114,7 +114,7 @@ VidCut is in **alpha**. That means:
 - The features listed above work, but only a few people (mostly the author)
   have used it, so there are probably bugs no one has found yet.
 - New features are added often, and things may still change.
-- Version numbers start with **0** (for example 0.10.0) until VidCut reaches
+- Version numbers start with **0** (for example 0.11.1) until VidCut reaches
   1.0. Before 1.0, an update may change how things work.
 
 Goals before 1.0:
@@ -138,6 +138,10 @@ too, because the project file only points to them.
 [Triqstr/vidcut](https://github.com/Triqstr/vidcut/issues). Say what you did,
 what you expected and what happened, and give the VidCut version
 (`apt policy vidcut` shows it).
+
+## Support VidCut
+
+VidCut is free. If it is useful to you, you can support it on [Ko-fi](https://ko-fi.com/futureflow). There is also a **♥ Donate** button at the top of the window.
 
 ## How this was made
 
