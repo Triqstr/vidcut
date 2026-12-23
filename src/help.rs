@@ -268,10 +268,12 @@ The video uses the size of your first video clip.",
     },
     Topic {
         title: "Using Help",
-        actions: &["help"],
+        actions: &["help", "donate"],
         body: "Press F1 or click <b>Help</b> at the top to open these how-tos. Pick a topic in the list on the left.
 
-Hover the mouse over any button to see what it does and its key.",
+Hover the mouse over any button to see what it does and its key.
+
+VidCut is free. If it is useful to you, click <b>♥ Donate</b> at the top to open its Ko-fi page in your web browser.",
     },
 ];
 

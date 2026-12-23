@@ -77,7 +77,10 @@ struct Inner {
 
 /// Every action: name, shortcuts, what it does.
 pub(crate) type Handler = fn(&VidCutWindow);
+const DONATE_URL: &str = "https://ko-fi.com/futureflow";
+
 pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
+    ("donate", &[], |w| w.open_donate_page()),
     ("import", &["<Control>i"], |w| w.choose_files()),
     ("open", &["<Control>o"], |w| w.open()),
     ("save", &["<Control>s"], |w| w.save(false)),
@@ -182,6 +185,11 @@ impl VidCutWindow {
         ));
         header.pack_start(&menu_button());
         header.pack_start(&crate::help::menu_button());
+        header.pack_start(&text_button(
+            "♥ Donate",
+            "vc.donate",
+            "Support VidCut: opens the Ko-fi page in your web browser",
+        ));
         let export_button = text_button(
             "Export MP4…",
             "vc.export",
@@ -1788,6 +1796,18 @@ impl VidCutWindow {
 
     fn set_status(&self, text: &str) {
         self.inner.status.set_label(text);
+    }
+
+    /// Opens the Ko-fi page in the default web browser.
+    fn open_donate_page(&self) {
+        if let Err(e) =
+            gio::AppInfo::launch_default_for_uri(DONATE_URL, None::<&gio::AppLaunchContext>)
+        {
+            self.show_error(
+                "Could not open a web browser",
+                &format!("{e}\n\nThe donate page is {DONATE_URL}"),
+            );
+        }
     }
 
     fn show_error(&self, title: &str, detail: &str) {

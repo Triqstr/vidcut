@@ -133,6 +133,10 @@ too, because the project file only points to them.
 what you expected and what happened, and give the VidCut version
 (`apt policy vidcut` shows it).
 
+## Support VidCut
+
+VidCut is free. If it is useful to you, you can support it on [Ko-fi](https://ko-fi.com/futureflow). There is also a **♥ Donate** button at the top of the window.
+
 ## How this was made
 
 I am not a programmer by background. The code was written with the help of an
