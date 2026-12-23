@@ -267,6 +267,22 @@ A • in the window title means there are changes not saved yet.
 The video uses the size of your first video clip.",
     },
     Topic {
+        title: "Updating VidCut",
+        actions: &["check-updates"],
+        body: "<b>Get the newest VidCut</b>
+1. Click <b>Settings</b> at the top, then <b>Check for updates…</b>
+2. If a newer version is out, VidCut says what's new. Click <b>Install</b>.
+3. VidCut downloads it, and your computer asks for your password to install it.
+4. Click <b>Restart now</b>. Your project is saved first and opens again.
+
+If you are already up to date, VidCut says so. The version you have is shown at the top of the Settings menu.
+
+<b>If it doesn't work</b>
+• “No VidCut release was found”: there is nothing to download yet, or the download page isn't public.
+• “Please finish the update in a terminal”: copy the command VidCut shows into a terminal.
+• Updates are downloaded with <b>curl</b>. If VidCut says it is missing, run <b>sudo apt install curl</b>.",
+    },
+    Topic {
         title: "Using Help",
         actions: &["help"],
         body: "Press F1 or click <b>Help</b> at the top to open these how-tos. Pick a topic in the list on the left.

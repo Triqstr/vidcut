@@ -2,6 +2,7 @@ mod engine;
 mod help;
 mod model;
 mod timeline_view;
+mod update;
 mod volume;
 mod window;
 

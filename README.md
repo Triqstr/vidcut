@@ -48,6 +48,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Cover part of the picture with a coloured box (drag to move, drag the corner to resize; as many as you like) | Menu ▸ Add cover box | B |
 | Make a box follow something that moves: move the red line on and drag the box again (it glides in between); hide/show it from the red line | drag; Menu ▸ Hide/Show box from here | |
 | How-tos for every feature | Help | F1 |
+| Check for a newer VidCut and install it | Settings ▸ Check for updates… | |
 | Clear selection and marks | | Esc |
 
 ## Saving and exporting
@@ -72,13 +73,18 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.10.1_amd64.deb
+    sudo apt install ./vidcut_0.11.0_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 
+To update later, click **Settings ▸ Check for updates…** in VidCut. It looks
+for the newest release on GitHub, downloads its `.deb`, asks for your password
+to install it, and then restarts. The check needs the GitHub releases page to be
+public.
+
 Without the package, these libraries are needed at run time:
 
-    sudo apt install libgtk-4-1 libges-1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+    sudo apt install libgtk-4-1 libges-1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav curl
 
 ## Building from source
 
@@ -108,7 +114,7 @@ VidCut is in **alpha**. That means:
 - The features listed above work, but only a few people (mostly the author)
   have used it, so there are probably bugs no one has found yet.
 - New features are added often, and things may still change.
-- Version numbers start with **0** (for example 0.10.1) until VidCut reaches
+- Version numbers start with **0** (for example 0.10.0) until VidCut reaches
   1.0. Before 1.0, an update may change how things work.
 
 Goals before 1.0:

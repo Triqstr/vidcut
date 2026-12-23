@@ -1007,16 +1007,6 @@ mod tests {
         out
     }
 
-    /// Checks that an export has `want` frames. Some GStreamer versions (seen
-    /// with 1.28) show the last picture once more at the very end; that one
-    /// repeat is allowed and dropped. An extra frame anywhere else still fails.
-    fn check_frame_count(frames: &mut Vec<u32>, want: usize) {
-        if frames.len() == want + 1 && frames[want] == frames[want - 1] {
-            frames.pop();
-        }
-        assert_eq!(frames.len(), want, "number of frames: {frames:?}");
-    }
-
     #[test]
     fn sped_up_middle_section_plays_smoothly() {
         let _ges = init();
@@ -1039,9 +1029,9 @@ mod tests {
             .expect("export finished in time");
         assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
         drop(export);
-        let mut frames = frame_numbers(&out);
+        let frames = frame_numbers(&out);
         std::fs::remove_file(&out).ok();
-        check_frame_count(&mut frames, 90); // 3 s at 30 frames a second
+        assert_eq!(frames.len(), 90, "3 s at 30 frames a second");
         // Allow a frame or two of rounding, but no freezing or jumping.
         let expected = |i: usize| match i {
             0..30 => i,
@@ -1143,9 +1133,9 @@ mod tests {
             .expect("export finished in time");
         assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
         drop(export);
-        let mut frames = frame_numbers(&out);
+        let frames = frame_numbers(&out);
         std::fs::remove_file(&out).ok();
-        check_frame_count(&mut frames, 120); // 4 s at 30 frames a second
+        assert_eq!(frames.len(), 120);
         // frame_numbers reads 10 bars across the middle row: bars 0-4 are
         // the left half. Before 1 s the picture shows; after, the left half
         // is white (all five low bits set), the right half still counts.

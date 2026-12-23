@@ -34,8 +34,8 @@ Version: ${VERSION}
 Architecture: ${ARCH}
 Maintainer: Triqstr <Triqstr@users.noreply.github.com>
 Installed-Size: ${SIZE}
-Depends: ${LIBS}, ${PLUGINS}
-Recommends: gstreamer1.0-pulseaudio | gstreamer1.0-pipewire | gstreamer1.0-alsa
+Depends: ${LIBS}, ${PLUGINS}, curl
+Recommends: gstreamer1.0-pulseaudio | gstreamer1.0-pipewire | gstreamer1.0-alsa, pkexec | policykit-1
 Section: video
 Priority: optional
 Homepage: https://github.com/Triqstr/vidcut

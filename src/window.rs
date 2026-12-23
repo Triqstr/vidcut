@@ -18,6 +18,8 @@ use crate::volume;
 mod boxes;
 #[path = "window_files.rs"]
 mod files;
+#[path = "window_update.rs"]
+mod update;
 pub(crate) use boxes::BoxDrag;
 
 const CSS: &str = "
@@ -83,6 +85,7 @@ pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("save", &["<Control>s"], |w| w.save(false)),
     ("save-as", &["<Control><Shift>s"], |w| w.save(true)),
     ("export", &["<Control>e"], |w| w.export()),
+    ("check-updates", &[], |w| w.check_updates()),
     ("play", &["space"], |w| w.toggle_play()),
     ("split", &["s"], |w| w.split()),
     ("ungroup", &["u"], |w| w.ungroup()),
@@ -182,6 +185,7 @@ impl VidCutWindow {
         ));
         header.pack_start(&menu_button());
         header.pack_start(&crate::help::menu_button());
+        header.pack_start(&settings_button());
         let export_button = text_button(
             "Export MP4…",
             "vc.export",
@@ -1842,6 +1846,22 @@ fn menu_button() -> gtk::MenuButton {
         .always_show_arrow(true)
         .popover(&popover)
         .tooltip_text("More commands")
+        .focusable(false)
+        .build()
+}
+
+/// The Settings drop-down: program-wide settings and tools.
+fn settings_button() -> gtk::MenuButton {
+    let app = gio::Menu::new();
+    app.append(Some("Check for updates…"), Some("vc.check-updates"));
+    let menu = gio::Menu::new();
+    menu.append_section(Some(&format!("VidCut {}", env!("CARGO_PKG_VERSION"))), &app);
+    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    gtk::MenuButton::builder()
+        .label("Settings")
+        .always_show_arrow(true)
+        .popover(&popover)
+        .tooltip_text("Settings and updates")
         .focusable(false)
         .build()
 }
