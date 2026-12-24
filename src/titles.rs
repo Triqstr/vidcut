@@ -800,18 +800,20 @@ mod tests {
     #[test]
     fn effects_stay_inside_their_band() {
         for e in Effect::ALL {
-            let t = title(e);
-            let (top, height) = band(&t, 320, 180);
-            assert!(top % 2 == 0 && height % 2 == 0);
-            for i in 0..40 {
-                let (n, b) = ink(&t, t.duration * i / 40);
-                if n > 0 {
-                    assert!(
-                        b[0] as i32 >= top && (b[1] as i32) < top + height,
-                        "{e:?} at {i}/40: rows {}-{} outside {top}+{height}",
-                        b[0],
-                        b[1]
-                    );
+            for y in [0.0, 0.2, 0.5, 0.8, 1.0] {
+                let t = Title { y, ..title(e) };
+                let (top, height) = band(&t, 320, 180);
+                assert!(top % 2 == 0 && height % 2 == 0);
+                for i in 0..40 {
+                    let (n, b) = ink(&t, t.duration * i / 40);
+                    if n > 0 {
+                        assert!(
+                            b[0] as i32 >= top && (b[1] as i32) < top + height,
+                            "{e:?} at {i}/40: rows {}-{} outside {top}+{height}",
+                            b[0],
+                            b[1]
+                        );
+                    }
                 }
             }
         }

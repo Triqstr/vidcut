@@ -26,6 +26,40 @@ pub(crate) struct TitleDrag {
     resize: bool,
 }
 
+/// Where a title goes when it is dragged by (dx, dy), as fractions of the
+/// picture: anywhere on it, catching on the middle. Rolling credits only go
+/// sideways, because they travel the whole height.
+fn dragged_to(from: &Title, dx: f64, dy: f64) -> (f64, f64) {
+    let snap = |v: f64| if (v - 0.5).abs() < SNAP { 0.5 } else { v };
+    let y = if from.effect == Effect::Credits {
+        0.5
+    } else {
+        snap((from.y + dy).clamp(0.0, 1.0))
+    };
+    (snap((from.x + dx).clamp(0.0, 1.0)), y)
+}
+
+/// A title while it is being dragged: standing still, with lines through the
+/// middle of the picture while it sits on it.
+fn draw_dragged(cr: &gtk::cairo::Context, title: &Title, w: f64, h: f64) {
+    cr.set_source_rgba(0.3, 0.65, 1.0, 0.9);
+    cr.set_line_width(1.0);
+    if title.x == 0.5 {
+        cr.move_to(w / 2.0, 0.0);
+        cr.line_to(w / 2.0, h);
+    }
+    if title.y == 0.5 && title.effect != Effect::Credits {
+        cr.move_to(0.0, h / 2.0);
+        cr.line_to(w, h / 2.0);
+    }
+    cr.stroke().ok();
+    let still = Title {
+        effect: Effect::Plain,
+        ..title.clone()
+    };
+    titles::draw(cr, &still, w, h, 0).ok();
+}
+
 fn colour_of(c: u32) -> gdk::RGBA {
     let part = |s: u32| ((c >> s) & 0xff) as f32 / 255.0;
     gdk::RGBA::new(part(16), part(8), part(0), 1.0)
@@ -85,24 +119,8 @@ impl VidCutWindow {
                 cr.save().ok();
                 cr.rectangle(left, top, w, h);
                 cr.clip();
-                // Lines through the middle while the title sits on it.
-                cr.set_source_rgba(0.3, 0.65, 1.0, 0.9);
-                cr.set_line_width(1.0);
-                if title.x == 0.5 {
-                    cr.move_to(left + w / 2.0, top);
-                    cr.line_to(left + w / 2.0, top + h);
-                }
-                if title.y == 0.5 {
-                    cr.move_to(left, top + h / 2.0);
-                    cr.line_to(left + w, top + h / 2.0);
-                }
-                cr.stroke().ok();
                 cr.translate(left, top);
-                let still = Title {
-                    effect: Effect::Plain,
-                    ..title.clone()
-                };
-                titles::draw(cr, &still, w, h, 0).ok();
+                draw_dragged(cr, &title, w, h);
                 cr.restore().ok();
             }
             for (shade, line) in [(0.0, 3.0), (1.0, 1.0)] {
@@ -180,9 +198,7 @@ impl VidCutWindow {
             let new = (a.w / 2.0 + dx).max(0.0).hypot((a.h / 2.0 + dy).max(0.0));
             drag.now.size = (from.size * new / half).clamp(MIN_SIZE, MAX_SIZE);
         } else {
-            let snap = |v: f64| if (v - 0.5).abs() < SNAP { 0.5 } else { v };
-            drag.now.x = snap((from.x + dx / w).clamp(0.0, 1.0));
-            drag.now.y = snap((from.y + dy / h).clamp(0.0, 1.0));
+            (drag.now.x, drag.now.y) = dragged_to(from, dx / w, dy / h);
         }
         drop(view);
         area.queue_draw();
@@ -342,6 +358,45 @@ impl VidCutWindow {
         preview.set_halign(gtk::Align::Center);
         let clock = Rc::new(Cell::new(0i64));
         let began = Rc::new(Cell::new(0i64));
+        // Dragging anywhere on the picture places the title.
+        let dragging = Rc::new(Cell::new(false));
+        let grabbed: Rc<RefCell<Option<Title>>> = Rc::default();
+        let drag = gtk::GestureDrag::new();
+        let (s, g) = (state.clone(), grabbed.clone());
+        drag.connect_drag_begin(move |_, _, _| {
+            *g.borrow_mut() = Some(s.borrow().clone());
+        });
+        let (s, g, held) = (state.clone(), grabbed.clone(), dragging.clone());
+        let area = preview.downgrade();
+        drag.connect_drag_update(move |_, dx, dy| {
+            let (Some(from), Some(area)) = (g.borrow().clone(), area.upgrade()) else {
+                return;
+            };
+            // Ignore tiny wobbles of a plain click.
+            if !held.get() && dx.hypot(dy) < 3.0 {
+                return;
+            }
+            held.set(true);
+            let (w, h) = (area.width().max(1) as f64, area.height().max(1) as f64);
+            let (x, y) = dragged_to(&from, dx / w, dy / h);
+            {
+                let mut t = s.borrow_mut();
+                (t.x, t.y) = (x, y);
+            }
+            area.queue_draw();
+        });
+        let (g, held, again) = (grabbed, dragging.clone(), began.clone());
+        drag.connect_drag_end(move |_, _, _| {
+            *g.borrow_mut() = None;
+            // Play the effect from the start in its new place.
+            if held.replace(false) {
+                again.set(0);
+            }
+        });
+        preview.add_controller(drag);
+        preview.set_cursor_from_name(Some("grab"));
+        let held = dragging;
+
         let restart = began.clone();
         let (s, c, b) = (state.clone(), clock.clone(), began.clone());
         let dark = backdrop.is_none();
@@ -362,6 +417,10 @@ impl VidCutWindow {
             } else {
                 title.clone()
             };
+            if held.get() {
+                draw_dragged(cr, &title, w as f64, h as f64);
+                return;
+            }
             // A short rest between rounds.
             let round = title.duration + SECOND / 2;
             let t = ((c.get() - b.get()).max(0) as Ns * 1000) % round;
@@ -558,7 +617,7 @@ impl VidCutWindow {
         let cancel = gtk::Button::with_label("Cancel");
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let tip = gtk::Label::builder()
-            .label("Afterwards, drag the title on the picture to place it.")
+            .label("Drag the title on the small picture to place it.")
             .css_classes(["dim-label"])
             .hexpand(true)
             .xalign(0.0)
@@ -638,6 +697,34 @@ impl VidCutWindow {
         {
             let end = self.inner.model.borrow().duration();
             self.seek(t.settled_at().min(end.saturating_sub(SECOND / 10)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_can_be_dragged_anywhere_except_credits_up_and_down() {
+        for effect in Effect::ALL {
+            let t = Title {
+                effect,
+                ..Default::default()
+            };
+            let up_down = effect != Effect::Credits;
+            for (dx, dy) in [(-0.5, -0.5), (0.5, 0.5), (-0.3, 0.2), (0.9, -0.9)] {
+                let (x, y) = dragged_to(&t, dx, dy);
+                assert_eq!(x, (0.5f64 + dx).clamp(0.0, 1.0), "{effect:?}");
+                let want = if up_down {
+                    (0.5f64 + dy).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                assert_eq!(y, want, "{effect:?}");
+            }
+            // Close to the middle it catches.
+            assert_eq!(dragged_to(&t, 0.01, -0.01), (0.5, 0.5));
         }
     }
 }

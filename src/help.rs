@@ -210,10 +210,11 @@ Select clips and choose <b>Menu ▸ Volume…</b> (or press V). Drag the slider,
 3. Type your text. Press Enter for a second line.
 4. Click the effects in the list: the small picture plays each one with your words.
 5. Pick a font, size and colour if you like, and how many seconds it shows. <b>Dark edge</b> keeps the letters readable on a bright picture.
-6. Click <b>Add title</b>.
+6. Drag the title on the small picture to where you want it: up, down or sideways.
+7. Click <b>Add title</b>.
 
-<b>Put it where you want it</b>
-• Drag the title on the picture. It catches on the middle of the picture, where a blue line shows.
+<b>Put it somewhere else later</b>
+• Drag the title on the video, while the red line is inside its time. Or double-click it and drag it on the small picture. It catches on the middle of the picture, where a blue line shows.
 • Drag its bottom-right corner (the small white square) to make it bigger or smaller.
 Rolling credits always travel up the whole picture, so only their left and right place matters.
 
