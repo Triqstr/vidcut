@@ -1571,6 +1571,9 @@ impl VidCutWindow {
         // The preview is still restarting after an edit: just change what
         // happens when it is ready.
         if let Some((t, play)) = inner.pending.get() {
+            if play {
+                let _ = inner.pipeline.set_state(gst::State::Paused);
+            }
             inner.pending.set(Some((t, !play)));
             self.set_playing(!play);
             return;
@@ -1611,11 +1614,26 @@ impl VidCutWindow {
             // Still restarting after an edit: go there once it is ready.
             inner.pending.set(Some((to, play)));
         } else if inner.started.get() {
-            self.start_settling();
-            let _ = inner.pipeline.seek_simple(
-                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                gst::ClockTime::from_nseconds(to),
-            );
+            if inner.settling.get() {
+                // The preview is still busy with the last seek or edit (after
+                // a speed change this can take a moment). A seek now can fail
+                // without a word, and playback would then carry on from the
+                // old place. Go there as soon as it is ready instead.
+                inner.pending.set(Some((to, inner.playing.get())));
+            } else {
+                self.start_settling();
+                let sought = inner.pipeline.seek_simple(
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                    gst::ClockTime::from_nseconds(to),
+                );
+                if sought.is_err() {
+                    // The preview refused: restart it, then go there.
+                    eprintln!("vidcut: seek refused; restarting the preview");
+                    inner.pending.set(Some((to, inner.playing.get())));
+                    let _ = inner.pipeline.set_state(gst::State::Ready);
+                    let _ = inner.pipeline.set_state(gst::State::Paused);
+                }
+            }
         }
         self.show_time();
         self.keep_playhead_visible();
@@ -1646,7 +1664,31 @@ impl VidCutWindow {
         self.inner.settling.set(false);
         if self.inner.resync.get() {
             self.after_edit();
+        } else {
+            // Never heard back (see start_settling): still go where the red line is.
+            self.go_to_pending();
         }
+    }
+
+    /// The preview is ready: go to the place (and play, if asked) that was
+    /// waiting for it.
+    fn go_to_pending(&self) {
+        let inner = &self.inner;
+        let Some((t, play)) = inner.pending.take() else {
+            return;
+        };
+        let at = inner
+            .pipeline
+            .query_position::<gst::ClockTime>()
+            .map(|p| p.nseconds());
+        // Right after starting, the preview is already at the beginning.
+        if at != Some(t) {
+            self.seek(t);
+        }
+        if play {
+            let _ = inner.pipeline.set_state(gst::State::Playing);
+        }
+        self.set_playing(play);
     }
 
     fn seek_end(&self) {
@@ -1701,14 +1743,7 @@ impl VidCutWindow {
         match msg.view() {
             MessageView::AsyncDone(_) => {
                 self.inner.settling.set(false);
-                if let Some((t, play)) = self.inner.pending.take() {
-                    if t > 0 {
-                        self.seek(t);
-                    }
-                    if play {
-                        let _ = self.inner.pipeline.set_state(gst::State::Playing);
-                    }
-                }
+                self.go_to_pending();
                 if !self.inner.settling.get() {
                     self.settled();
                 }
