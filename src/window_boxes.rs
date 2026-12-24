@@ -35,6 +35,7 @@ impl VidCutWindow {
         area.set_draw_func(move |_, cr, width, height| {
             if let Some(this) = Self::from_weak(&w) {
                 this.draw_boxes(cr, width as f64, height as f64);
+                this.draw_titles(cr, width as f64, height as f64);
             }
         });
 
@@ -44,24 +45,45 @@ impl VidCutWindow {
             let Some(this) = Self::from_weak(&w) else {
                 return;
             };
-            if !this.box_drag_begin(x, y) {
+            if this.title_drag_begin(x, y) {
+                this.update_actions();
+                this.inner.area.queue_draw();
+                this.inner.box_area.queue_draw();
+            } else if !this.box_drag_begin(x, y) {
                 // Not on a box: let clicks on the picture do nothing else.
                 g.set_state(gtk::EventSequenceState::Denied);
             }
         });
         let w = self.weak();
         drag.connect_drag_update(move |_, dx, dy| {
-            if let Some(this) = Self::from_weak(&w) {
+            if let Some(this) = Self::from_weak(&w)
+                && !this.title_drag_update(dx, dy)
+            {
                 this.box_drag_update(dx, dy);
             }
         });
         let w = self.weak();
         drag.connect_drag_end(move |_, _, _| {
-            if let Some(this) = Self::from_weak(&w) {
+            if let Some(this) = Self::from_weak(&w)
+                && !this.title_drag_end()
+            {
                 this.box_drag_end();
             }
         });
         area.add_controller(drag);
+
+        // Double-click a title to change it.
+        let click = gtk::GestureClick::new();
+        let w = self.weak();
+        click.connect_released(move |_, n, x, y| {
+            if let Some(this) = Self::from_weak(&w)
+                && n == 2
+                && this.title_at(x, y).is_some()
+            {
+                this.edit_title();
+            }
+        });
+        area.add_controller(click);
 
         // Cursor: arrows on a selected box's corner, a hand over boxes.
         let motion = gtk::EventControllerMotion::new();
@@ -70,6 +92,11 @@ impl VidCutWindow {
             let Some(this) = Self::from_weak(&w) else {
                 return;
             };
+            if let Some((_, corner)) = this.title_at(x, y) {
+                let name = if corner { "nwse-resize" } else { "grab" };
+                this.inner.box_area.set_cursor_from_name(Some(name));
+                return;
+            }
             let cursor = match this.box_at(x, y).map(|(b, c)| (b.id, c)) {
                 Some((_, true)) => "nwse-resize",
                 Some((_, false)) => "grab",
@@ -81,7 +108,7 @@ impl VidCutWindow {
     }
 
     /// Where the video sits inside the preview: (left, top, width, height).
-    fn video_rect(&self, width: f64, height: f64) -> Option<(f64, f64, f64, f64)> {
+    pub(super) fn video_rect(&self, width: f64, height: f64) -> Option<(f64, f64, f64, f64)> {
         // The engine is busy (borrowed) while it updates: draw nothing then.
         let f = self.inner.engine.try_borrow().ok()?.format()?;
         let (fw, fh) = (f.width.max(1) as f64, f.height.max(1) as f64);
@@ -205,6 +232,7 @@ impl VidCutWindow {
             if hit.is_some() {
                 // A box and clips are not selected together.
                 view.selection.clear();
+                view.title_sel = None;
                 view.gap = None;
             }
         }
@@ -318,6 +346,7 @@ impl VidCutWindow {
             {
                 let mut view = self.inner.view.borrow_mut();
                 view.box_sel = new_id;
+                view.title_sel = None;
                 view.selection.clear();
                 // Show it: put the red line where it starts if it is elsewhere.
                 if view.playhead < start || end.is_some_and(|e| view.playhead >= e) {

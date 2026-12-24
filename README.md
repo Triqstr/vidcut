@@ -10,7 +10,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 ## What it does
 
 - Import MP4 video, MP3 audio and JPG, PNG or WebP pictures (Import button, Ctrl+I, drag and drop, or `vidcut file.mp4 song.mp3`)
-- Three tracks: **Video** (videos and pictures), **Audio** (the video's sound) and **MP3**
+- Four tracks: **Titles** (animated words over the video), **Video** (videos and pictures), **Audio** (the video's sound) and **MP3**
 - Pictures show for 5 seconds; drag a picture's right edge to make it show longer or shorter
 - Preview with play/pause; click or drag on the ruler to move the red line
 - Waveforms on the sound tracks
@@ -45,6 +45,8 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Level out volume: select the clip that sounds right, then | Menu ▸ Use as volume reference | |
 | …select the clips to change (Ctrl+click for more), then | Menu ▸ Match volume to reference | |
 | Set the volume of the selected clips by hand, or mute them | Menu ▸ Volume… | V |
+| Add an animated title: type it, pick an effect, drag it into place (13 effects) | Menu ▸ Add title… | T |
+| Change a title: double-click it in the Titles track or on the picture | Menu ▸ Change title… | |
 | Cover part of the picture with a coloured box (drag to move, drag the corner to resize; as many as you like) | Menu ▸ Add cover box | B |
 | Make a box follow something that moves: move the red line on and drag the box again (it glides in between); hide/show it from the red line | drag; Menu ▸ Hide/Show box from here | |
 | How-tos for every feature | Help | F1 |
@@ -73,7 +75,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.11.2_amd64.deb
+    sudo apt install ./vidcut_0.12.0_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 
@@ -114,7 +116,7 @@ VidCut is in **alpha**. That means:
 - The features listed above work, but only a few people (mostly the author)
   have used it, so there are probably bugs no one has found yet.
 - New features are added often, and things may still change.
-- Version numbers start with **0** (for example 0.11.2) until VidCut reaches
+- Version numbers start with **0** (for example 0.12.0) until VidCut reaches
   1.0. Before 1.0, an update may change how things work.
 
 Goals before 1.0:

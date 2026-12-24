@@ -27,7 +27,8 @@ pub const TOPICS: &[Topic] = &[
 
 You can also open files from your file manager with VidCut, or drag them onto it.
 
-<b>The three tracks</b>
+<b>The tracks</b>
+• <b>Titles</b>: words shown over the video.
 • <b>Video</b>: videos and pictures.
 • <b>Audio</b>: the sound that came with a video.
 • <b>MP3</b>: music, narration or other sound files.
@@ -197,6 +198,37 @@ VidCut ignores pauses and silence when measuring, and won't raise a clip so far 
 
 <b>Set a volume by hand</b>
 Select clips and choose <b>Menu ▸ Volume…</b> (or press V). Drag the slider, tick <b>Mute</b> for no sound, or click <b>Normal</b> to reset.",
+    },
+    Topic {
+        title: "Titles",
+        actions: &["add-title", "edit-title", "delete-title"],
+        body: "Titles are words over the video that arrive with an effect: letters that drop and bounce, a typewriter, a neon sign, rolling credits and more. The background is see-through, so the video shows behind the letters.
+
+<b>Add a title</b>
+1. Put the red line where the title should start. (Or mark a part with I and O, and the title shows for just that part.)
+2. Choose <b>Menu ▸ Add title…</b> (or press T).
+3. Type your text. Press Enter for a second line.
+4. Click the effects in the list: the small picture plays each one with your words.
+5. Pick a font, size and colour if you like, and how many seconds it shows. <b>Dark edge</b> keeps the letters readable on a bright picture.
+6. Click <b>Add title</b>.
+
+<b>Put it where you want it</b>
+• Drag the title on the picture. It catches on the middle of the picture, where a blue line shows.
+• Drag its bottom-right corner (the small white square) to make it bigger or smaller.
+Rolling credits always travel up the whole picture, so only their left and right place matters.
+
+<b>Change when it shows</b>
+Titles have their own track, above the Video track.
+• Drag a title along the track to move it. It catches on the red line and on the ends of clips.
+• Drag its right edge to make it show longer or shorter.
+• With a title selected, P moves it to the red line, and comma / period nudge it one frame.
+Titles may overlap: they are then drawn one above the other in the track, and all of them show.
+
+<b>Change or remove it</b>
+• Double-click a title (in the track or on the picture), or click it and choose <b>Menu ▸ Change title…</b>
+• Click it and press Delete (or <b>Menu ▸ Delete title</b>).
+
+A title stays with the picture it was put on: when you move that clip, or cut something out before it, the title moves along. A new title starts out looking like the last one you made, so a set of titles matches.",
     },
     Topic {
         title: "Cover boxes",

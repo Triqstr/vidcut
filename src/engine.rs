@@ -7,6 +7,7 @@ use std::path::Path;
 use ges::prelude::*;
 
 use crate::model::{CoverBox, IMAGE_SOURCE_LEN, Lane, Model, Ns, Source, VideoFormat};
+use crate::titles::{self, Title};
 use crate::volume::{BLOCKS_PER_SECOND, Waveform};
 
 pub struct Engine {
@@ -21,6 +22,17 @@ pub struct Engine {
     box_layers: Vec<ges::Layer>,
     box_clips: Vec<(ges::Layer, ges::Clip)>,
     boxes_shown: Option<(Vec<CoverBox>, Ns, Option<VideoFormat>)>,
+    /// Titles: one layer each, above the boxes, and what each one shows.
+    title_layers: Vec<ges::Layer>,
+    title_clips: HashMap<u64, TitleClip>,
+}
+
+struct TitleClip {
+    /// The title as it is drawn: its start set to 0, its length as shown.
+    title: Title,
+    format: VideoFormat,
+    layer: ges::Layer,
+    clip: ges::Clip,
 }
 
 /// Everything about a model clip except where it starts. While these stay
@@ -68,6 +80,8 @@ impl Engine {
             box_layers: Vec::new(),
             box_clips: Vec::new(),
             boxes_shown: None,
+            title_layers: Vec::new(),
+            title_clips: HashMap::new(),
         }
     }
 
@@ -133,7 +147,10 @@ impl Engine {
     /// Updates the GES timeline so it matches `model`. Clips that only moved
     /// are moved; changed clips are rebuilt.
     pub fn sync(&mut self, model: &Model) -> Result<(), String> {
-        let result = self.update(model).and_then(|_| self.update_boxes(model));
+        let result = self
+            .update(model)
+            .and_then(|_| self.update_boxes(model))
+            .and_then(|_| self.update_titles(model));
         self.timeline.commit_sync();
         result
     }
@@ -226,6 +243,10 @@ impl Engine {
                 let layer = self.timeline.append_layer();
                 let _ = self.timeline.move_layer(&layer, 0);
                 self.box_layers.push(layer);
+                // Titles stay above the boxes.
+                for layer in &self.title_layers {
+                    let _ = self.timeline.move_layer(layer, 0);
+                }
             }
             let layer = self.box_layers[i].clone();
             let clip = layer
@@ -258,6 +279,75 @@ impl Engine {
                 animate_box(&clip, b, end, fw, fh)?;
             }
             self.box_clips.push((layer, clip));
+        }
+        Ok(())
+    }
+
+    /// Draws the titles: each is a see-through picture on its own layer above
+    /// everything else, with the text painted on every frame. A title that
+    /// only moved in time is only moved.
+    fn update_titles(&mut self, model: &Model) -> Result<(), String> {
+        let end = model.duration();
+        // What should show: (title, its length within the edit).
+        let wanted: Vec<(&Title, Ns)> = match self.format {
+            Some(_) => model
+                .titles()
+                .iter()
+                .filter(|t| t.start < end)
+                .map(|t| (t, t.end().min(end) - t.start))
+                .collect(),
+            None => Vec::new(),
+        };
+        // A title cut short by the end of the video still leaves nicely.
+        let drawn = |t: &Title, len: Ns| Title {
+            start: 0,
+            duration: len,
+            ..t.clone()
+        };
+        let format = self.format;
+        self.title_clips.retain(|id, c| {
+            let keep = wanted.iter().any(|&(t, len)| {
+                t.id == *id && Some(c.format) == format && drawn(t, len) == c.title
+            });
+            if !keep {
+                let _ = c.layer.remove_clip(&c.clip);
+            }
+            keep
+        });
+        let Some(format) = format else {
+            return Ok(());
+        };
+        for (title, len) in wanted {
+            let start = gst::ClockTime::from_nseconds(title.start);
+            if let Some(c) = self.title_clips.get(&title.id) {
+                if c.clip.start() == start || c.clip.set_start(start) {
+                    continue;
+                }
+                let _ = c.layer.remove_clip(&c.clip);
+                self.title_clips.remove(&title.id);
+            }
+            // A layer no other title uses: titles may overlap in time.
+            let used = |l: &ges::Layer| self.title_clips.values().any(|c| c.layer == *l);
+            let layer = match self.title_layers.iter().find(|l| !used(l)) {
+                Some(l) => l.clone(),
+                None => {
+                    let layer = self.timeline.append_layer();
+                    let _ = self.timeline.move_layer(&layer, 0);
+                    self.title_layers.push(layer.clone());
+                    layer
+                }
+            };
+            let title_drawn = drawn(title, len);
+            let clip = place_title(&layer, &title_drawn, title.start, format)?;
+            self.title_clips.insert(
+                title.id,
+                TitleClip {
+                    title: title_drawn,
+                    format,
+                    layer,
+                    clip,
+                },
+            );
         }
         Ok(())
     }
@@ -644,6 +734,89 @@ pub fn waveform(uri: &str) -> Result<Waveform, String> {
     Ok(wave)
 }
 
+/// Makes the GES clip that shows one title.
+fn place_title(
+    layer: &ges::Layer,
+    title: &Title,
+    start: Ns,
+    format: VideoFormat,
+) -> Result<ges::Clip, String> {
+    let fail = |e: &dyn std::fmt::Display| format!("Cannot show a title: {e}");
+    let (w, h) = (format.width.max(2) & !1, format.height.max(2) & !1);
+    let band = titles::band(title, w, h);
+    let asset = ges::Asset::request::<ges::TestClip>(None).map_err(|e| fail(&e))?;
+    let clip = layer
+        .add_asset_full(
+            &asset,
+            Some(gst::ClockTime::from_nseconds(start)),
+            Some(gst::ClockTime::ZERO),
+            Some(gst::ClockTime::from_nseconds(title.duration)),
+            ges::TrackType::VIDEO,
+        )
+        .map_err(|e| fail(&e))?;
+    let test = clip
+        .downcast_ref::<ges::TestClip>()
+        .ok_or(fail(&"no clip"))?;
+    test.set_vpattern(ges::VideoTestPattern::SolidColor);
+    clip.set_child_property("foreground-color", 0u32.to_value())
+        .map_err(|e| fail(&e))?;
+    for (name, value) in [
+        ("posx", 0),
+        ("posy", band.0),
+        ("width", w as i32),
+        ("height", band.1),
+    ] {
+        clip.set_child_property(name, value.to_value())
+            .map_err(|e| fail(&e))?;
+    }
+    // Only the rows the title touches are made, then painted on their way
+    // to the mixer.
+    let effect = ges::Effect::new(&format!(
+        "videoconvertscale method=nearest-neighbour add-borders=false ! \
+         video/x-raw,format=BGRA,width={w},height={},pixel-aspect-ratio=1/1 ! \
+         identity name=title-painter",
+        band.1
+    ))
+    .map_err(|e| fail(&e))?;
+    clip.add(&effect).map_err(|e| fail(&e))?;
+    let pad = effect
+        .element()
+        .and_then(|e| e.downcast::<gst::Bin>().ok())
+        .and_then(|b| b.by_name("title-painter"))
+        .and_then(|i| i.static_pad("src"))
+        .ok_or(fail(&"no painter"))?;
+    let title = title.clone();
+    let still: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(buffer) = info.buffer_mut() {
+            let t = buffer.pts().map_or(0, |t| t.nseconds());
+            let buffer = buffer.make_mut();
+            if let Ok(mut map) = buffer.map_writable() {
+                let mut still = still.lock().unwrap_or_else(|e| e.into_inner());
+                let mut put = |data: &[u8]| {
+                    if data.len() == map.len() {
+                        map.copy_from_slice(data);
+                    }
+                };
+                if !titles::is_still(&title, t) {
+                    if let Some(data) = titles::pixels(&title, w, h, band, t) {
+                        put(&data);
+                    }
+                } else {
+                    if still.is_none() {
+                        *still = titles::pixels(&title, w, h, band, t);
+                    }
+                    if let Some(data) = still.as_deref() {
+                        put(data);
+                    }
+                }
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(clip)
+}
+
 /// Makes a moving box glide: its place, size and on/off follow the box's
 /// points, using GStreamer control sources on the box's picture.
 fn animate_box(clip: &ges::Clip, b: &CoverBox, end: Ns, fw: f64, fh: f64) -> Result<(), String> {
@@ -971,9 +1144,9 @@ mod tests {
         assert!(written.has_video && written.has_audio);
     }
 
-    /// The number drawn on each frame of tests/media/counter.mp4 (10 black
-    /// or white bars, one bit each), for every frame of a video file.
-    fn frame_numbers(path: &Path) -> Vec<u32> {
+    /// Runs `look` on every frame of a video file, in grey: (pixels, row
+    /// length, width, height).
+    fn look_at_frames<T>(path: &Path, look: impl Fn(&[u8], usize, usize, usize) -> T) -> Vec<T> {
         use gst_app::AppSink;
         let uri = gst::glib::filename_to_uri(path, None).unwrap();
         let pipeline = gst::parse::launch(&format!(
@@ -994,17 +1167,23 @@ mod tests {
             let st = sample.caps().unwrap().structure(0).unwrap().to_owned();
             let w = st.get::<i32>("width").unwrap() as usize;
             let h = st.get::<i32>("height").unwrap() as usize;
-            let stride = w.div_ceil(4) * 4;
             let buf = sample.buffer().unwrap().map_readable().unwrap();
-            let row = &buf[(h / 2) * stride..];
-            let n = (0..10)
-                .filter(|bit| row[bit * w / 10 + w / 20] > 128)
-                .map(|bit| 1 << bit)
-                .sum();
-            out.push(n);
+            out.push(look(&buf, w.div_ceil(4) * 4, w, h));
         }
         pipeline.set_state(gst::State::Null).unwrap();
         out
+    }
+
+    /// The number drawn on each frame of tests/media/counter.mp4 (10 black
+    /// or white bars, one bit each), for every frame of a video file.
+    fn frame_numbers(path: &Path) -> Vec<u32> {
+        look_at_frames(path, |buf, stride, w, h| {
+            let row = &buf[(h / 2) * stride..];
+            (0..10)
+                .filter(|bit| row[bit * w / 10 + w / 20] > 128)
+                .map(|bit| 1 << bit)
+                .sum()
+        })
     }
 
     /// Checks that an export has `want` frames. Some GStreamer versions (seen
@@ -1218,5 +1397,90 @@ mod tests {
         assert_eq!(f[91] >> 5, 0b11111, "{:010b}", f[91]);
         // Hidden: the picture shows again.
         assert_eq!(f[110], 110);
+    }
+
+    #[test]
+    fn titles_are_drawn_over_the_video_at_the_right_time() {
+        use crate::model::CoverBox;
+        use crate::titles::Effect;
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("counter.mp4")).unwrap()); // 4 s, 160x96
+        m.append(v).unwrap();
+        // All black, so that only the title is seen.
+        m.add_box(CoverBox {
+            id: 0,
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            color: 0,
+            start: 0,
+            end: None,
+            keys: Vec::new(),
+        })
+        .unwrap();
+        let id = m
+            .add_title(Title {
+                text: "MMMMMMMM".into(), // typed at 0.08 s a letter
+                effect: Effect::Typewriter,
+                size: 0.2,
+                y: 0.75,
+                edge: false,
+                start: 0,
+                duration: 2 * SECOND,
+                ..Default::default()
+            })
+            .unwrap();
+        e.sync(&m).unwrap();
+        // Moved after it was placed: 1 s to 3 s.
+        m.move_title(id, SECOND as i64).unwrap();
+        e.sync(&m).unwrap();
+        assert_eq!(e.title_clips[&id].clip.start().nseconds(), SECOND);
+        // A second one at the same time, in the top half.
+        m.add_title(Title {
+            text: "MMM".into(),
+            effect: Effect::Plain,
+            size: 0.2,
+            y: 0.2,
+            start: 2 * SECOND,
+            duration: 10 * SECOND, // past the end of the video
+            ..Default::default()
+        })
+        .unwrap();
+        e.sync(&m).unwrap();
+        assert!(near(e.timeline().duration().nseconds(), 4 * SECOND));
+
+        let out = std::env::temp_dir().join(format!("vidcut-titles-{}.mp4", std::process::id()));
+        let export = Export::start(&m, &out).unwrap();
+        let msg = export
+            .pipeline()
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(60),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("export finished in time");
+        assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
+        drop(export);
+        // Bright pixels in the top and bottom half of each frame.
+        let f = look_at_frames(&out, |buf, stride, w, h| {
+            let count = |rows: std::ops::Range<usize>| {
+                rows.flat_map(|y| &buf[y * stride..y * stride + w])
+                    .filter(|&&p| p > 120)
+                    .count()
+            };
+            (count(0..h / 2), count(h / 2..h))
+        });
+        std::fs::remove_file(&out).ok();
+        assert_eq!((f[28].1, f[92].1), (0, 0), "before and after");
+        let all = f[70].1;
+        assert!(all > 300, "{all}");
+        // 0.2 s in: 3 of 8 letters.
+        assert!(f[36].1 > all / 5 && f[36].1 < all * 3 / 5, "{:?}", f[36]);
+        assert_eq!(f[58].0, 0);
+        assert!(f[62].0 > 100 && f[118].0 > 100, "{:?} {:?}", f[62], f[118]);
     }
 }

@@ -6,18 +6,22 @@ use std::rc::Rc;
 use gtk::cairo;
 
 use crate::model::{Clip, Lane, Model, Ns, SECOND, format_time};
+use crate::titles::Title;
 use crate::volume::{Waveform, block_index as peak_index, db_label};
 
 pub const LABEL_W: f64 = 72.0;
 pub const RULER_H: f64 = 24.0;
 pub const LANE_H: f64 = 54.0;
+/// The Titles track, above the others.
+pub const TITLES_H: f64 = 34.0;
+const LANES_TOP: f64 = RULER_H + TITLES_H;
 const PAD: f64 = 4.0;
 
 pub const MIN_PPS: f64 = 0.5;
 pub const MAX_PPS: f64 = 600.0;
 
 pub fn height() -> i32 {
-    (RULER_H + LANE_H * Lane::ALL.len() as f64 + PAD) as i32
+    (LANES_TOP + LANE_H * Lane::ALL.len() as f64 + PAD) as i32
 }
 
 /// What the timeline shows besides the clips themselves.
@@ -40,6 +44,13 @@ pub struct ViewState {
     /// Cover box selected on the picture, and one being dragged.
     pub box_sel: Option<u64>,
     pub box_drag: Option<crate::window::BoxDrag>,
+    /// Title selected, and one being dragged on the picture.
+    pub title_sel: Option<u64>,
+    pub title_drag: Option<crate::window::TitleDrag>,
+    /// A title being dragged along the timeline: (id, how far so far), or by
+    /// its right edge: (id, new length).
+    pub title_moving: Option<(u64, i64)>,
+    pub title_resize: Option<(u64, Ns)>,
     /// A picture whose right edge is being dragged: (clip id, new length).
     pub resize: Option<(u64, Ns)>,
     /// Clips being dragged along the timeline: (clip ids, how far so far).
@@ -61,6 +72,10 @@ impl Default for ViewState {
             volume_ref: None,
             box_sel: None,
             box_drag: None,
+            title_sel: None,
+            title_drag: None,
+            title_moving: None,
+            title_resize: None,
             resize: None,
             moving: None,
         }
@@ -100,22 +115,64 @@ impl ViewState {
 
 fn lane_top(lane: Lane) -> f64 {
     let i = Lane::ALL.iter().position(|&l| l == lane).unwrap_or(0);
-    RULER_H + LANE_H * i as f64
+    LANES_TOP + LANE_H * i as f64
 }
 
 pub fn lane_at(y: f64) -> Option<Lane> {
-    if y < RULER_H {
+    if y < LANES_TOP {
         return None;
     }
-    Lane::ALL.get(((y - RULER_H) / LANE_H) as usize).copied()
+    Lane::ALL.get(((y - LANES_TOP) / LANE_H) as usize).copied()
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Hit {
     Ruler(Ns),
     Clip(u64),
+    Title(u64),
     Empty(Lane, Ns),
     Nothing,
+}
+
+/// Where each title is drawn in the Titles track: (id, top, height). Titles
+/// that show at the same time share the height.
+fn title_rows(model: &Model) -> Vec<(u64, f64, f64)> {
+    let mut titles: Vec<_> = model.titles().iter().collect();
+    titles.sort_by_key(|t| (t.start, t.id));
+    let mut ends: Vec<Ns> = Vec::new(); // where each row is free again
+    let mut rows = Vec::new();
+    for t in titles {
+        let row = match ends.iter().position(|&e| e <= t.start) {
+            Some(r) => r,
+            None => {
+                ends.push(0);
+                ends.len() - 1
+            }
+        };
+        ends[row] = t.end();
+        rows.push((t.id, row));
+    }
+    let h = (TITLES_H - PAD) / ends.len().max(1) as f64;
+    rows.into_iter()
+        .map(|(id, r)| (id, RULER_H + PAD / 2.0 + h * r as f64, h))
+        .collect()
+}
+
+/// The title at (x, y) in the Titles track, and whether it is its right
+/// edge, which changes how long it shows.
+pub fn title_at(model: &Model, view: &ViewState, x: f64, y: f64) -> Option<(u64, bool)> {
+    if x < view.scroll_x + LABEL_W {
+        return None;
+    }
+    title_rows(model)
+        .into_iter()
+        .filter(|&(_, top, h)| y >= top && y < top + h)
+        .find_map(|(id, ..)| {
+            let t = model.title(id)?;
+            let (x0, x1) = (view.x_of(t.start), view.x_of(t.end()));
+            let edge = (x1 - x).abs() <= EDGE_GRAB && x1 - x0 > 2.0 * EDGE_GRAB;
+            (edge || (x >= x0 && x < x1)).then_some((id, edge))
+        })
 }
 
 /// What is at content position (x, y).
@@ -140,11 +197,17 @@ const SNAP_PX: f64 = 8.0;
 /// Adjusts a drag of `ids` by `delta` so their edges snap to the start of
 /// the timeline, the red line, the marks or the edges of other clips when close.
 pub fn snap_delta(model: &Model, view: &ViewState, ids: &[u64], delta: i64) -> i64 {
-    let moving: Vec<&Clip> = model
+    let edges: Vec<Ns> = model
         .clips()
         .iter()
         .filter(|c| ids.contains(&c.id))
+        .flat_map(|c| [c.start, c.end()])
         .collect();
+    snap_edges(model, view, ids, &edges, delta)
+}
+
+/// The same for the edges of anything else, such as a title.
+pub fn snap_edges(model: &Model, view: &ViewState, ids: &[u64], edges: &[Ns], delta: i64) -> i64 {
     let mut targets: Vec<Ns> = vec![0, view.playhead];
     targets.extend(view.mark_in);
     targets.extend(view.mark_out);
@@ -154,15 +217,13 @@ pub fn snap_delta(model: &Model, view: &ViewState, ids: &[u64], delta: i64) -> i
     }
     let reach = SNAP_PX / view.pps * SECOND as f64;
     let mut best: Option<(f64, i64)> = None;
-    for c in &moving {
-        for edge in [c.start, c.end()] {
-            let moved = edge as i64 + delta;
-            for &t in &targets {
-                let off = t as i64 - moved;
-                let dist = (off as f64).abs();
-                if dist <= reach && best.is_none_or(|(d, _)| dist < d) {
-                    best = Some((dist, off));
-                }
+    for &edge in edges {
+        let moved = edge as i64 + delta;
+        for &t in &targets {
+            let off = t as i64 - moved;
+            let dist = (off as f64).abs();
+            if dist <= reach && best.is_none_or(|(d, _)| dist < d) {
+                best = Some((dist, off));
             }
         }
     }
@@ -176,6 +237,9 @@ pub fn hit(model: &Model, view: &ViewState, x: f64, y: f64) -> Hit {
     }
     if x < view.scroll_x + LABEL_W {
         return Hit::Nothing;
+    }
+    if let Some((id, _)) = title_at(model, view, x, y) {
+        return Hit::Title(id);
     }
     let Some(lane) = lane_at(y) else {
         return Hit::Nothing;
@@ -307,6 +371,12 @@ pub fn draw(cr: &cairo::Context, width: f64, height: f64, model: &Model, v: &Vie
         }
     }
 
+    for (id, top, h) in title_rows(model) {
+        if let Some(t) = model.title(id) {
+            draw_title(cr, v, t, top, h);
+        }
+    }
+
     // Playhead.
     let x = v.x_of(v.playhead).floor() + 0.5;
     rgb(cr, 0xff4040, 1.0);
@@ -333,6 +403,12 @@ pub fn draw(cr: &cairo::Context, width: f64, height: f64, model: &Model, v: &Vie
         cr.move_to(left + 12.0, lane_top(lane) + LANE_H / 2.0 + 4.0);
         cr.show_text(lane.name()).ok();
     }
+    rgb(cr, TITLE_COLOR, 1.0);
+    cr.rectangle(left, RULER_H + PAD / 2.0, 4.0, TITLES_H - PAD);
+    cr.fill().ok();
+    rgb(cr, 0xdddddd, 1.0);
+    cr.move_to(left + 12.0, RULER_H + TITLES_H / 2.0 + 4.0);
+    cr.show_text("Titles").ok();
     rgb(cr, 0x1f1f1f, 1.0);
     cr.rectangle(left, 0.0, LABEL_W, RULER_H);
     cr.fill().ok();
@@ -342,6 +418,57 @@ pub fn draw(cr: &cairo::Context, width: f64, height: f64, model: &Model, v: &Vie
 fn group_color(group: u64) -> u32 {
     const COLORS: [u32; 6] = [0xffd84d, 0x5ce1e6, 0xff6fb5, 0x9be564, 0xb48cff, 0xff9f43];
     COLORS[(group as usize + COLORS.len() - 1) % COLORS.len()]
+}
+
+const TITLE_COLOR: u32 = 0xc2487a;
+
+fn draw_title(cr: &cairo::Context, v: &ViewState, t: &Title, top: f64, h: f64) {
+    let start = match v.title_moving {
+        Some((id, delta)) if id == t.id => (t.start as i64 + delta).max(0) as Ns,
+        _ => t.start,
+    };
+    let duration = match v.title_resize {
+        Some((id, len)) if id == t.id => len,
+        _ => t.duration,
+    };
+    let (x0, x1) = (v.x_of(start), v.x_of(start + duration));
+    if x1 < v.scroll_x || x0 > v.scroll_x + v.visible_w {
+        return;
+    }
+    let selected = v.title_sel == Some(t.id);
+    let w = (x1 - x0 - 1.0).max(1.0);
+    rounded(cr, x0 + 0.5, top + 1.0, w, h - 2.0, 4.0);
+    rgb(cr, TITLE_COLOR, if selected { 1.0 } else { 0.75 });
+    cr.fill_preserve().ok();
+    rgb(cr, if selected { 0xffffff } else { 0x000000 }, 0.9);
+    cr.set_line_width(if selected { 2.0 } else { 1.0 });
+    cr.stroke().ok();
+
+    cr.save().ok();
+    cr.rectangle(x0, top, (w - 12.0).max(0.0), h);
+    cr.clip();
+    rgb(cr, 0xffffff, 0.95);
+    let size = (h * 0.6).clamp(6.0, 11.0);
+    cr.set_font_size(size);
+    cr.move_to(
+        x0.max(v.scroll_x + LABEL_W) + 6.0,
+        top + h / 2.0 + size * 0.36,
+    );
+    cr.show_text(&format!("{}  ({})", t.label(), t.effect.about().0))
+        .ok();
+    cr.restore().ok();
+
+    // Grip on the right edge: drag it to change the length.
+    if w > 14.0 {
+        rgb(cr, 0xffffff, 0.8);
+        cr.set_line_width(1.0);
+        let reach = (h / 2.0 - 4.0).clamp(1.0, 7.0);
+        for dx in [5.5, 8.5] {
+            cr.move_to(x1 - dx, top + h / 2.0 - reach);
+            cr.line_to(x1 - dx, top + h / 2.0 + reach);
+        }
+        cr.stroke().ok();
+    }
 }
 
 fn draw_clip(
@@ -512,6 +639,31 @@ mod tests {
             Hit::Empty(Lane::Music, 5 * SECOND)
         );
         assert_eq!(hit(&m, &v, 10.0, lane_y(Lane::Video)), Hit::Nothing);
+    }
+
+    #[test]
+    fn titles_have_their_own_track() {
+        let mut m = model();
+        let title = |start| Title {
+            text: "Hi".into(),
+            start: start * SECOND,
+            duration: 4 * SECOND,
+            ..Default::default()
+        };
+        let a = m.add_title(title(0)).unwrap();
+        let v = ViewState {
+            pps: 10.0,
+            ..Default::default()
+        };
+        let y = RULER_H + TITLES_H / 2.0;
+        assert_eq!(hit(&m, &v, LABEL_W + 20.0, y), Hit::Title(a));
+        assert_eq!(hit(&m, &v, LABEL_W + 60.0, y), Hit::Nothing);
+        assert_eq!(title_at(&m, &v, LABEL_W + 38.0, y), Some((a, true)));
+        // One that overlaps goes below it, each half as high.
+        let b = m.add_title(title(2)).unwrap();
+        let x = LABEL_W + 25.0;
+        assert_eq!(hit(&m, &v, x, RULER_H + 6.0), Hit::Title(a));
+        assert_eq!(hit(&m, &v, x, RULER_H + TITLES_H - 6.0), Hit::Title(b));
     }
 
     #[test]

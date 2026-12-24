@@ -18,9 +18,12 @@ use crate::volume;
 mod boxes;
 #[path = "window_files.rs"]
 mod files;
+#[path = "window_titles.rs"]
+mod title_window;
 #[path = "window_update.rs"]
 mod update;
 pub(crate) use boxes::BoxDrag;
+pub(crate) use title_window::TitleDrag;
 
 const CSS: &str = "
 .preview { background-color: black; }
@@ -46,7 +49,9 @@ struct Inner {
     play_button: gtk::Button,
     time_label: gtk::Label,
     area: gtk::DrawingArea,
-    /// Cover boxes drawn over the video preview.
+    /// The video preview.
+    picture: gtk::Picture,
+    /// Cover boxes and titles drawn over the video preview.
     box_area: gtk::DrawingArea,
     scroller: gtk::ScrolledWindow,
     status: gtk::Label,
@@ -138,6 +143,9 @@ pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("box-hide", &[], |w| w.box_show(false)),
     ("box-show", &[], |w| w.box_show(true)),
     ("box-still", &[], |w| w.box_still()),
+    ("add-title", &["t"], |w| w.add_title()),
+    ("edit-title", &[], |w| w.edit_title()),
+    ("delete-title", &[], |w| w.delete_title()),
     ("help", &["F1"], |w| {
         crate::help::show(w.inner.window.upcast_ref(), 0)
     }),
@@ -368,6 +376,7 @@ impl VidCutWindow {
                 play_button,
                 time_label,
                 area,
+                picture,
                 box_area,
                 scroller,
                 status,
@@ -475,7 +484,7 @@ impl VidCutWindow {
         // Clicks: select clips or empty space, or move the red line on the ruler.
         let click = gtk::GestureClick::new();
         let w = self.weak();
-        click.connect_pressed(move |g, _, x, y| {
+        click.connect_pressed(move |g, n, x, y| {
             let Some(this) = Self::from_weak(&w) else {
                 return;
             };
@@ -483,6 +492,18 @@ impl VidCutWindow {
             let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
             let alt = state.contains(gdk::ModifierType::ALT_MASK);
             this.on_click(x, y, ctrl, alt);
+            if n == 2
+                && tv::title_at(&this.inner.model.borrow(), &this.inner.view.borrow(), x, y)
+                    .is_some()
+            {
+                // Once the click is finished, so the drag it also starts ends.
+                let w = this.weak();
+                glib::idle_add_local_once(move || {
+                    if let Some(this) = Self::from_weak(&w) {
+                        this.edit_title();
+                    }
+                });
+            }
         });
         inner.area.add_controller(click);
 
@@ -498,8 +519,16 @@ impl VidCutWindow {
             inner.scrub_from.set(Some((x, y)));
             let edge = tv::image_edge_at(&inner.model.borrow(), &inner.view.borrow(), x, y);
             let hit = tv::hit(&inner.model.borrow(), &inner.view.borrow(), x, y);
+            let title = tv::title_at(&inner.model.borrow(), &inner.view.borrow(), x, y);
             let mut view = inner.view.borrow_mut();
-            if let Some(id) = edge {
+            if let Some((id, edge)) = title {
+                let len = inner.model.borrow().title(id).map_or(0, |t| t.duration);
+                if edge {
+                    view.title_resize = Some((id, len));
+                } else {
+                    view.title_moving = Some((id, 0));
+                }
+            } else if let Some(id) = edge {
                 let len = inner
                     .model
                     .borrow()
@@ -524,6 +553,9 @@ impl VidCutWindow {
             let Some((x, y)) = this.inner.scrub_from.get() else {
                 return;
             };
+            if this.drag_title(dx) {
+                return;
+            }
             let (resizing, moving) = {
                 let view = this.inner.view.borrow();
                 (view.resize, view.moving.clone())
@@ -586,6 +618,7 @@ impl VidCutWindow {
                 return;
             };
             this.inner.scrub_from.set(None);
+            this.drop_title();
             let (resized, moved) = {
                 let mut view = this.inner.view.borrow_mut();
                 (view.resize.take(), view.moving.take())
@@ -623,16 +656,19 @@ impl VidCutWindow {
             let inner = &this.inner;
             let model = inner.model.borrow();
             let view = inner.view.borrow();
-            let cursor =
-                if view.resize.is_some() || tv::image_edge_at(&model, &view, x, y).is_some() {
-                    Some("ew-resize")
-                } else if view.moving.as_ref().is_some_and(|(_, d)| *d != 0) {
-                    Some("grabbing")
-                } else if matches!(tv::hit(&model, &view, x, y), Hit::Clip(_)) {
-                    Some("grab")
-                } else {
-                    None
-                };
+            let cursor = if view.resize.is_some()
+                || view.title_resize.is_some()
+                || tv::title_at(&model, &view, x, y).is_some_and(|(_, edge)| edge)
+                || tv::image_edge_at(&model, &view, x, y).is_some()
+            {
+                Some("ew-resize")
+            } else if view.moving.as_ref().is_some_and(|(_, d)| *d != 0) {
+                Some("grabbing")
+            } else if matches!(tv::hit(&model, &view, x, y), Hit::Clip(_) | Hit::Title(_)) {
+                Some("grab")
+            } else {
+                None
+            };
             inner.area.set_cursor_from_name(cursor);
         });
         inner.area.add_controller(motion);
@@ -1091,7 +1127,79 @@ impl VidCutWindow {
         );
     }
 
+    /// Drags a title along the Titles track, or its right edge; false when
+    /// neither is being dragged.
+    fn drag_title(&self, dx: f64) -> bool {
+        let inner = &self.inner;
+        let mut view = inner.view.borrow_mut();
+        let model = inner.model.borrow();
+        let grabbed = view
+            .title_moving
+            .map(|m| m.0)
+            .or(view.title_resize.map(|r| r.0));
+        let Some(t) = grabbed.and_then(|id| model.title(id)) else {
+            return false;
+        };
+        // Ignore tiny wobbles of a plain click.
+        let raw = if dx.abs() < 3.0 {
+            0
+        } else {
+            (dx / view.pps * SECOND as f64) as i64
+        };
+        let snap = |edges: &[Ns]| match raw {
+            0 => 0,
+            _ => tv::snap_edges(&model, &view, &[], edges, raw),
+        };
+        let say = if view.title_moving.is_some() {
+            let last = model.duration().saturating_sub(SECOND / 2) as i64;
+            let to = (t.start as i64 + snap(&[t.start, t.end()])).clamp(0, last);
+            view.title_moving = Some((t.id, to - t.start as i64));
+            format!("Moving: the title starts at {}.", format_time(to as Ns))
+        } else {
+            let len = (t.duration as i64 + snap(&[t.end()])).max(SECOND as i64 / 2) as Ns;
+            view.title_resize = Some((t.id, len));
+            format!("The title shows for {}.", format_time(len))
+        };
+        drop(model);
+        drop(view);
+        self.set_status(&say);
+        inner.area.queue_draw();
+        true
+    }
+
+    fn drop_title(&self) {
+        let (moved, resized) = {
+            let mut view = self.inner.view.borrow_mut();
+            (view.title_moving.take(), view.title_resize.take())
+        };
+        if let Some((id, delta)) = moved
+            && delta != 0
+        {
+            self.run_edit("Title moved.", |m, _| m.move_title(id, delta));
+            self.say_title_start(id);
+        }
+        if let Some((id, len)) = resized
+            && self
+                .inner
+                .model
+                .borrow()
+                .title(id)
+                .is_some_and(|t| t.duration != len)
+        {
+            self.run_edit(
+                &format!("The title now shows for {}.", format_time(len)),
+                |m, _| m.change_title(id, |t| t.duration = len),
+            );
+        }
+    }
+
     fn delete(&self) {
+        if self.inner.view.borrow().selection.is_empty()
+            && self.inner.view.borrow().title_sel.is_some()
+        {
+            self.delete_title();
+            return;
+        }
         if self.inner.view.borrow().selection.is_empty() && self.selected_box().is_some() {
             self.delete_box();
             return;
@@ -1133,6 +1241,9 @@ impl VidCutWindow {
     /// Moves the selected clips; with nothing selected, moves the red line.
     fn nudge(&self, delta: i64) {
         let ids = self.selection();
+        if ids.is_empty() && self.nudge_title(delta) {
+            return;
+        }
         if ids.is_empty() {
             let t = self.inner.view.borrow().playhead as i64 + delta;
             self.seek(t.max(0) as Ns);
@@ -1145,6 +1256,9 @@ impl VidCutWindow {
 
     fn move_to_playhead(&self) {
         let ids = self.selection();
+        if ids.is_empty() && self.title_to_playhead() {
+            return;
+        }
         if self.run_edit("Moved to the red line.", |m, v| {
             m.move_clips_to(&ids, v.playhead)
         }) {
@@ -1337,6 +1451,7 @@ impl VidCutWindow {
         {
             let mut view = self.inner.view.borrow_mut();
             view.selection.clear();
+            view.title_sel = None;
             view.gap = None;
             (view.mark_in, view.mark_out) = (None, None);
         }
@@ -1358,6 +1473,7 @@ impl VidCutWindow {
                 let model = inner.model.borrow();
                 let mut view = inner.view.borrow_mut();
                 view.selection.retain(|&id| model.clip(id).is_some());
+                view.title_sel = view.title_sel.filter(|&id| model.title(id).is_some());
                 view.gap = None;
                 view.playhead = view.playhead.min(model.duration());
             }
@@ -1384,6 +1500,7 @@ impl VidCutWindow {
             let model = inner.model.borrow();
             let mut view = inner.view.borrow_mut();
             view.selection.retain(|&id| model.clip(id).is_some());
+            view.title_sel = view.title_sel.filter(|&id| model.title(id).is_some());
             view.gap = None;
             view.playhead = view.playhead.min(model.duration());
             (model.is_empty(), model.duration())
@@ -1482,7 +1599,14 @@ impl VidCutWindow {
                     .iter()
                     .any(|&id| Some(id) != reference && model.has_sound(id)),
         );
-        enable("delete", selected || view.gap.is_some() || box_sel);
+        let title_sel = view.title_sel.is_some_and(|id| model.title(id).is_some());
+        enable("add-title", has);
+        enable("edit-title", title_sel);
+        enable("delete-title", title_sel);
+        enable(
+            "delete",
+            selected || view.gap.is_some() || box_sel || title_sel,
+        );
         enable("ripple", selected);
         enable(
             "speed",
@@ -1492,7 +1616,7 @@ impl VidCutWindow {
                     .is_some_and(|c| !model.sources[c.source].image)
             }) || (view.selection.is_empty() && view.marked_range().is_some()),
         );
-        enable("to-playhead", selected);
+        enable("to-playhead", selected || title_sel);
         // With nothing selected these move the red line instead.
         for name in [
             "nudge-left",
@@ -1516,7 +1640,16 @@ impl VidCutWindow {
                 self.seek(t);
                 return;
             }
+            Hit::Title(id) => {
+                self.select_title(id);
+                self.set_status(
+                    "Title selected. Drag it to change when it shows, drag its right edge to \
+                     change how long, double-click it to change the text or effect.",
+                );
+                return;
+            }
             Hit::Clip(id) => {
+                self.inner.view.borrow_mut().title_sel = None;
                 self.inner.view.borrow_mut().box_sel = None;
                 self.inner.box_area.queue_draw();
                 let ids = if alt {
@@ -1545,6 +1678,7 @@ impl VidCutWindow {
                 {
                     let mut view = self.inner.view.borrow_mut();
                     view.selection.clear();
+                    view.title_sel = None;
                     view.gap = gap.map(|(a, b)| (lane, a, b));
                 }
                 if gap.is_some() {
@@ -1554,10 +1688,12 @@ impl VidCutWindow {
             Hit::Nothing => {
                 let mut view = self.inner.view.borrow_mut();
                 view.selection.clear();
+                view.title_sel = None;
                 view.gap = None;
             }
         }
         self.update_actions();
+        self.inner.box_area.queue_draw();
         self.inner.area.queue_draw();
     }
 
@@ -1884,6 +2020,11 @@ fn menu_button() -> gtk::MenuButton {
     sound.append(Some("Match volume to reference"), Some("vc.match-volume"));
     sound.append_item(&item("Volume…", "vc.volume", "v"));
     let menu = gio::Menu::new();
+    let titles = gio::Menu::new();
+    titles.append_item(&item("Add title…", "vc.add-title", "t"));
+    titles.append(Some("Change title…"), Some("vc.edit-title"));
+    titles.append_item(&item("Delete title", "vc.delete-title", "Delete"));
+    menu.append_section(Some("Titles"), &titles);
     menu.append_section(Some("Groups"), &groups);
     menu.append_section(Some("Sound"), &sound);
     let boxes = gio::Menu::new();

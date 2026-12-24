@@ -14,6 +14,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::titles::Title;
+
 /// Time in nanoseconds.
 pub type Ns = u64;
 pub const SECOND: Ns = 1_000_000_000;
@@ -142,6 +144,7 @@ struct State {
     clips: Vec<Clip>,
     next_id: u64,
     boxes: Vec<CoverBox>,
+    titles: Vec<Title>,
 }
 
 /// A coloured box drawn over the video, to hide part of the picture.
@@ -366,6 +369,50 @@ impl State {
         self.clips.sort_by_key(|c| (c.start, c.id));
     }
 
+    /// Titles stay with the picture they were put on: when an edit moved the
+    /// video under a title's start, the title moves along. (Titles the edit
+    /// itself placed are left alone.)
+    fn carry_titles(&mut self, old: &State) {
+        for i in 0..self.titles.len() {
+            let t = &self.titles[i];
+            let start = t.start;
+            if old.titles.iter().all(|o| o.id != t.id || o.start != start) {
+                continue;
+            }
+            let on_video = |c: &&Clip| c.lane == Lane::Video;
+            let Some(was) = old
+                .clips
+                .iter()
+                .filter(on_video)
+                .find(|c| c.start <= start && start < c.end())
+            else {
+                continue;
+            };
+            // The moment of the video file under the title, found again in
+            // the new edit (in the same clip, or a piece cut from it).
+            let moment = was.inpoint + was.source_offset(start - was.start);
+            let now = self
+                .clips
+                .iter()
+                .filter(on_video)
+                .filter(|c| {
+                    c.source == was.source
+                        && c.inpoint <= moment
+                        && moment < c.inpoint + c.source_len()
+                        && (c.id == was.id || old.clips.iter().all(|o| o.id != c.id))
+                })
+                .min_by_key(|c| (c.id != was.id, c.start.abs_diff(start)));
+            if let Some(c) = now {
+                let offset = ((moment - c.inpoint) as f64 / c.speed).round() as Ns;
+                let to = c.start + offset;
+                // Rounding with sped-up clips is not a move.
+                if to.abs_diff(start) > 1_000 {
+                    self.titles[i].start = to;
+                }
+            }
+        }
+    }
+
     /// A group needs at least two clips; a clip left on its own leaves it.
     fn drop_lone_groups(&mut self) {
         let groups: Vec<Option<u64>> = self.clips.iter().map(|c| c.group).collect();
@@ -442,6 +489,7 @@ impl Model {
         let mut next = self.state.clone();
         let out = f(&mut next)?;
         next.drop_lone_groups();
+        next.carry_titles(&self.state);
         if !next.is_valid() {
             return Err("That would make clips overlap.".into());
         }
@@ -732,6 +780,62 @@ impl Model {
         })
     }
 
+    pub fn titles(&self) -> &[Title] {
+        &self.state.titles
+    }
+
+    pub fn title(&self, id: u64) -> Option<&Title> {
+        self.state.titles.iter().find(|t| t.id == id)
+    }
+
+    /// Adds a title (its `id` is ignored) and returns its id.
+    pub fn add_title(&mut self, t: Title) -> EditResult<u64> {
+        if t.text.trim().is_empty() {
+            return Err("Type some text for the title first.".into());
+        }
+        self.edit(|s| {
+            let id = s.new_id();
+            s.titles.push(Title { id, ..t.clamped() });
+            Ok(id)
+        })
+    }
+
+    /// Changes one title with `f`, as one undoable edit.
+    pub fn change_title(&mut self, id: u64, f: impl FnOnce(&mut Title)) -> EditResult<()> {
+        let old = self.title(id).ok_or("That title is gone.")?;
+        let mut t = old.clone();
+        f(&mut t);
+        let t = Title { id, ..t.clamped() };
+        if t.text.trim().is_empty() {
+            return Err("Type some text for the title first.".into());
+        }
+        if t == *old {
+            return Err("The title did not change.".into());
+        }
+        self.edit(|s| {
+            for o in s.titles.iter_mut().filter(|o| o.id == id) {
+                *o = t.clone();
+            }
+            Ok(())
+        })
+    }
+
+    /// Moves a title along the timeline; it stays within the edit.
+    pub fn move_title(&mut self, id: u64, delta: i64) -> EditResult<()> {
+        let last = self.duration().saturating_sub(crate::titles::MIN_TITLE);
+        self.change_title(id, |t| {
+            t.start = (t.start as i64 + delta).clamp(0, last as i64) as Ns;
+        })
+    }
+
+    pub fn delete_title(&mut self, id: u64) -> EditResult<()> {
+        self.title(id).ok_or("Select a title first.")?;
+        self.edit(|s| {
+            s.titles.retain(|t| t.id != id);
+            Ok(())
+        })
+    }
+
     /// Moves clips along the timeline by `delta` nanoseconds (negative = left).
     /// They keep their tracks; a linked video's sound moves with it.
     pub fn move_clips(&mut self, ids: &[u64], delta: i64) -> EditResult<()> {
@@ -879,6 +983,16 @@ impl Model {
                 }
             }
             s.clips = out;
+            // Titles in the range go too; ones partly in it keep the rest.
+            let cut = |t: Ns| if t <= a { t } else { t.max(b) - len };
+            for t in &mut s.titles {
+                let (from, to) = (cut(t.start), cut(t.end()));
+                if t.start < b && t.end() > a {
+                    t.duration = to - from;
+                }
+                t.start = from;
+            }
+            s.titles.retain(|t| t.duration >= crate::titles::MIN_TITLE);
             Ok(())
         })
     }
@@ -894,6 +1008,8 @@ pub struct ProjectFile {
     pub clips: Vec<Clip>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub boxes: Vec<CoverBox>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub titles: Vec<Title>,
 }
 
 pub const PROJECT_FORMAT: &str = "vidcut-project";
@@ -908,6 +1024,7 @@ impl Model {
             sources: self.sources.iter().map(|s| s.path.clone()).collect(),
             clips: self.state.clips.clone(),
             boxes: self.state.boxes.clone(),
+            titles: self.state.titles.clone(),
         }
     }
 
@@ -945,16 +1062,19 @@ impl Model {
             }
         }
         let boxes: Vec<CoverBox> = file.boxes.iter().map(|b| b.clone().clamped()).collect();
+        let titles: Vec<Title> = file.titles.iter().map(|t| t.clone().clamped()).collect();
         let next_id = clips
             .iter()
             .map(|c| c.id)
             .chain(boxes.iter().map(|b| b.id))
+            .chain(titles.iter().map(|t| t.id))
             .max()
             .unwrap_or(0);
         let mut state = State {
             clips,
             next_id,
             boxes,
+            titles,
         };
         if !state.is_valid() {
             return Err("The project has clips on top of each other.".into());
@@ -1457,6 +1577,80 @@ mod tests {
         let back: ProjectFile = serde_json::from_str(&json).unwrap();
         let m2 = Model::from_file(&back, m.sources.clone()).unwrap();
         assert_eq!(m2.with_groups(&[left]).len(), 2);
+    }
+
+    fn title_at(start: Ns) -> Title {
+        Title {
+            text: "Hi".into(),
+            start,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn titles_are_added_changed_saved_and_undone() {
+        let (mut m, _) = one_video();
+        assert!(m.add_title(Title::default()).is_err(), "no text");
+        let id = m.add_title(title_at(2 * S)).unwrap();
+        m.move_title(id, -5 * S as i64).unwrap();
+        assert_eq!(m.title(id).unwrap().start, 0);
+        m.move_title(id, 50 * S as i64).unwrap();
+        assert_eq!(m.title(id).unwrap().start, 9 * S + S / 2);
+        m.change_title(id, |t| t.duration = 0).unwrap();
+        assert_eq!(m.title(id).unwrap().duration, crate::titles::MIN_TITLE);
+        assert!(m.change_title(id, |_| ()).is_err(), "nothing changed");
+
+        let json = serde_json::to_string(&m.to_file()).unwrap();
+        let file: ProjectFile = serde_json::from_str(&json).unwrap();
+        let mut again = Model::from_file(&file, m.sources.clone()).unwrap();
+        assert_eq!(again.titles(), m.titles());
+        // New ids don't clash with the ones read.
+        assert_ne!(again.add_title(title_at(0)).unwrap(), id);
+
+        m.delete_title(id).unwrap();
+        assert!(m.titles().is_empty());
+        m.undo();
+        assert_eq!(m.titles().len(), 1);
+    }
+
+    #[test]
+    fn titles_stay_with_their_video() {
+        let start = |m: &Model, id| m.title(id).unwrap().start;
+        let (mut m, v) = one_video();
+        let id = m.add_title(title_at(6 * S)).unwrap();
+        // Cutting changes nothing; closing up an earlier piece moves it.
+        let right = m.split(&[], 4 * S).unwrap()[0];
+        assert_eq!(start(&m, id), 6 * S);
+        m.ripple_delete(&[v]).unwrap();
+        assert_eq!(start(&m, id), 2 * S);
+        // Moving the clip, and changing its speed.
+        m.move_clips(&[right], 3 * S as i64).unwrap();
+        assert_eq!(start(&m, id), 5 * S);
+        m.set_speed(&[right], 2.0).unwrap();
+        assert_eq!(start(&m, id), 4 * S);
+        m.undo();
+        assert_eq!(start(&m, id), 5 * S);
+        // Moving the title itself is not undone by the rule.
+        m.move_title(id, S as i64).unwrap();
+        assert_eq!(start(&m, id), 6 * S);
+    }
+
+    #[test]
+    fn deleting_a_range_cuts_titles_too() {
+        let (mut m, _) = one_video();
+        let before = m.add_title(title_at(0)).unwrap(); // 0-4
+        let inside = m
+            .add_title(Title {
+                duration: S,
+                ..title_at(4 * S)
+            })
+            .unwrap();
+        let after = m.add_title(title_at(6 * S)).unwrap(); // 6-10
+        m.delete_range(3 * S, 5 * S).unwrap();
+        let span = |id| m.title(id).map(|t| (t.start / S, t.end() / S));
+        assert_eq!(span(before), Some((0, 3)));
+        assert_eq!(span(inside), None);
+        assert_eq!(span(after), Some((4, 8)));
     }
 
     #[test]
