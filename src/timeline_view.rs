@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use gtk::cairo;
 
+use crate::effects;
 use crate::model::{Clip, Lane, Model, Ns, SECOND, format_time};
 use crate::titles::Title;
 use crate::volume::{Waveform, block_index as peak_index, db_label};
@@ -540,11 +541,31 @@ fn draw_clip(
                 .and_then(|s| s.iter().copied().reduce(f32::max))
                 .unwrap_or(0.0) as f64;
             // Louder or quieter as the clip's volume says.
-            let p = (p * clip.volume).min(1.0);
+            let into = v.t_of(px as f64).saturating_sub(start);
+            let p = (p * clip.volume * clip.fade_at(into)).min(1.0);
             cr.move_to(px as f64 + 0.5, mid - p * amp);
             cr.line_to(px as f64 + 0.5, mid + p * amp + 0.5);
         }
         cr.stroke().ok();
+    }
+
+    // Fades and other transitions: a dark wedge at the start or end.
+    let (enter, leave) = clip.transition_lens();
+    for (len, edge, dir) in [(enter, x0 + 0.5, 1.0), (leave, x0 + 0.5 + w, -1.0)] {
+        if len > 0 {
+            let far = edge + dir * (len as f64 / SECOND as f64 * v.pps).min(w);
+            cr.move_to(edge, y);
+            cr.line_to(far, y);
+            cr.line_to(edge, y + h);
+            cr.close_path();
+            rgb(cr, 0x000000, 0.45);
+            cr.fill().ok();
+            cr.move_to(edge, y + h);
+            cr.line_to(far, y);
+            rgb(cr, 0xffffff, 0.8);
+            cr.set_line_width(1.0);
+            cr.stroke().ok();
+        }
     }
 
     // Name, clipped to the clip.
@@ -566,6 +587,17 @@ fn draw_clip(
     }
     if v.volume_ref == Some(clip.id) && lane != Lane::Video {
         name.push_str("  ★ volume reference");
+    }
+    if lane == Lane::Video {
+        if let Some(look) = clip.look.as_deref().and_then(effects::find_look) {
+            name.push_str(&format!("  ({})", look.name));
+        }
+        // The wedges show plain fades; the others are named.
+        for (t, end) in [(&clip.enter, "start"), (&clip.leave, "end")] {
+            if let Some(t) = t.as_ref().filter(|t| t.about().key != effects::FADE) {
+                name.push_str(&format!("  ({end}: {})", t.about().name));
+            }
+        }
     }
     if image {
         name.push_str(&format!("  ({})", format_time(duration)));

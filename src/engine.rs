@@ -6,7 +6,8 @@ use std::path::Path;
 
 use ges::prelude::*;
 
-use crate::model::{CoverBox, IMAGE_SOURCE_LEN, Lane, Model, Ns, Source, VideoFormat};
+use crate::effects::{Frame, Painter, Transition};
+use crate::model::{Clip, CoverBox, IMAGE_SOURCE_LEN, Lane, Model, Ns, Source, VideoFormat};
 use crate::titles::{self, Title};
 use crate::volume::{BLOCKS_PER_SECOND, Waveform};
 
@@ -38,7 +39,7 @@ struct TitleClip {
 /// Everything about a model clip except where it starts. While these stay
 /// the same, a clip that moves is only moved, not rebuilt: rebuilding clips
 /// many times a second (holding down a nudge key) crashed GStreamer.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Placed {
     source: usize,
     lane: Lane,
@@ -47,6 +48,9 @@ struct Placed {
     duration: Ns,
     speed: u64,
     volume: u64,
+    enter: Option<Transition>,
+    leave: Option<Transition>,
+    look: Option<String>,
 }
 
 impl Placed {
@@ -59,6 +63,9 @@ impl Placed {
             duration: c.duration,
             speed: c.speed.to_bits(),
             volume: c.volume.to_bits(),
+            enter: c.enter.clone(),
+            leave: c.leave.clone(),
+            look: c.look.clone(),
         }
     }
 }
@@ -377,8 +384,19 @@ impl Engine {
                 (Lane::Audio | Lane::Music, _) => ges::TrackType::AUDIO,
             };
             // A picture always starts at its (only) frame.
-            let inpoint = if source.image { 0 } else { clip.inpoint };
+            let mut inpoint = if source.image { 0 } else { clip.inpoint };
             let sped = !source.image && (clip.speed - 1.0).abs() > 1e-6;
+            // A sped-up piece that runs to the end of the file can come out a
+            // hair longer than the file, by rounding (the sound's speed has
+            // only 7 digits), and GES then refuses it. Starting that much
+            // earlier makes it fit.
+            let hair = clip.source_len() / 10_000_000 + 10;
+            if sped {
+                let latest = source.duration.saturating_sub(clip.source_len() + hair);
+                if inpoint.saturating_sub(latest) <= 2 * hair {
+                    inpoint = inpoint.min(latest);
+                }
+            }
             // With a speed change the clip is first placed with the length of
             // file it plays, then the speed effect is added and the timeline
             // length set (GES checks the file is long enough at each step).
@@ -410,20 +428,36 @@ impl Engine {
                     }
                 }
             }
-            if sped {
-                let rate = clip.speed;
-                let mut effects = Vec::new();
-                if tracks.contains(ges::TrackType::VIDEO) {
-                    // videorate counts from the start of what it is given, so a
-                    // section from the middle of a file froze, then jumped
-                    // ahead. "single-segment" makes everything start at 0.
-                    effects.push(format!(
-                        "identity single-segment=true ! videorate rate={rate}"
-                    ));
+            let painter = Painter::of(clip).filter(|_| tracks.contains(ges::TrackType::VIDEO));
+            // Fades and looks are painted on the clip's own frames, before
+            // any speed change (see `paint_effects`).
+            let mut picture = Vec::new();
+            if painter.is_some() {
+                picture.push(PAINT.to_string());
+            }
+            if sped && tracks.contains(ges::TrackType::VIDEO) {
+                // videorate counts from the start of what it is given, so a
+                // section from the middle of a file froze, then jumped
+                // ahead. "single-segment" makes everything start at 0.
+                picture.push(format!(
+                    "identity single-segment=true ! videorate rate={}",
+                    clip.speed
+                ));
+            }
+            if !picture.is_empty() {
+                let effect = ges::Effect::new(&picture.join(" ! ")).map_err(|e| e.to_string())?;
+                ges_clip
+                    .add(&effect)
+                    .map_err(|e| format!("Cannot add an effect to {}: {e}", source.file_name()))?;
+                if let Some(painter) = painter {
+                    paint_effects(&effect, painter, if sped { clip.speed } else { 1.0 })?;
                 }
+            }
+            if sped {
+                let mut effects = Vec::new();
                 if tracks.contains(ges::TrackType::AUDIO) {
                     // "tempo" changes speed but keeps voices at their normal pitch.
-                    effects.push(format!("pitch tempo={rate}"));
+                    effects.push(format!("pitch tempo={}", clip.speed));
                 }
                 for desc in effects {
                     let effect = ges::Effect::new(&desc).map_err(|e| e.to_string())?;
@@ -431,12 +465,28 @@ impl Engine {
                         format!("Cannot change speed of {}: {e}", source.file_name())
                     })?;
                 }
-                if !ges_clip.set_duration(gst::ClockTime::from_nseconds(clip.duration)) {
+                // (A whole file has no earlier: it ends a hair sooner instead.)
+                let fits = [0, hair, 2 * hair].into_iter().any(|less| {
+                    ges_clip.set_duration(gst::ClockTime::from_nseconds(
+                        clip.duration.saturating_sub(less),
+                    ))
+                });
+                if !fits {
                     let _ = self.layers[&clip.lane].remove_clip(&ges_clip);
                     return Err(format!(
                         "Cannot change the speed of {}. Is gstreamer1.0-plugins-bad installed?",
                         source.file_name()
                     ));
+                }
+            }
+            // Last: GES rewrites the curve when the clip's length changes.
+            if (clip.enter.is_some() || clip.leave.is_some())
+                && tracks.contains(ges::TrackType::AUDIO)
+            {
+                for child in ges_clip.children(false) {
+                    if child.is::<ges::AudioSource>() {
+                        fade_sound(&child, clip, inpoint)?;
+                    }
                 }
             }
             Ok(ges_clip.upcast())
@@ -732,6 +782,92 @@ pub fn waveform(uri: &str) -> Result<Waveform, String> {
             .push(((power / count as f64).sqrt() as f32).min(1.0));
     }
     Ok(wave)
+}
+
+/// The element whose frames `paint_effects` paints on.
+const PAINT: &str = "videoconvert ! video/x-raw,format={I420,A420} ! identity name=effect-painter";
+
+/// Paints a clip's transitions and look on its frames as they pass. The
+/// frames are only touched while there is something to change, so the rest of
+/// the clip plays as if it had no effects.
+fn paint_effects(effect: &ges::Effect, mut painter: Painter, speed: f64) -> Result<(), String> {
+    use gst_video::prelude::*;
+    let pad = effect
+        .element()
+        .and_then(|e| e.downcast::<gst::Bin>().ok())
+        .and_then(|b| b.by_name("effect-painter"))
+        .and_then(|i| i.static_pad("src"))
+        .ok_or("Cannot show an effect: no painter")?;
+    let mut format: Option<(gst::Caps, gst_video::VideoInfo)> = None;
+    let painter = std::sync::Mutex::new(move |pad: &gst::Pad, buffer: &mut gst::Buffer| {
+        // Stream time runs from 0 at the start of the clip (whichever part
+        // of the file it plays), at the file's own speed.
+        let segment = pad.sticky_event::<gst::event::Segment>(0)?;
+        let t = segment
+            .segment()
+            .downcast_ref::<gst::ClockTime>()?
+            .to_stream_time(buffer.pts())?;
+        let t = (t.nseconds() as f64 / speed) as Ns;
+        if !painter.changes(t) {
+            return None;
+        }
+        let caps = pad.current_caps()?;
+        if format.as_ref().is_none_or(|(c, _)| *c != caps) {
+            let info = gst_video::VideoInfo::from_caps(&caps).ok()?;
+            format = Some((caps, info));
+        }
+        let (_, info) = format.as_ref()?;
+        let mut frame =
+            gst_video::VideoFrameRef::from_buffer_ref_writable(buffer.make_mut(), info).ok()?;
+        let mut strides = [0; 4];
+        for (to, &from) in strides.iter_mut().zip(info.stride()) {
+            *to = from as usize;
+        }
+        painter.paint(
+            &mut Frame {
+                planes: frame.planes_data_mut(),
+                strides,
+                width: info.width() as usize,
+                height: info.height() as usize,
+                full_range: info.colorimetry().range() == gst_video::VideoColorRange::Range0_255,
+            },
+            t,
+        );
+        Some(())
+    });
+    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        if let Some(buffer) = info.buffer_mut() {
+            let mut paint = painter.lock().unwrap_or_else(|e| e.into_inner());
+            paint(pad, buffer);
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(())
+}
+
+/// Makes a clip's sound rise and fall with its transitions. The times are
+/// places in the sound file, so they follow the clip's speed.
+fn fade_sound(sound: &ges::TimelineElement, clip: &Clip, inpoint: Ns) -> Result<(), String> {
+    use gst_controller::prelude::*;
+    let source = sound
+        .downcast_ref::<ges::TrackElement>()
+        .ok_or("Cannot fade the sound")?;
+    source.set_auto_clamp_control_sources(false);
+    let curve = gst_controller::InterpolationControlSource::new();
+    curve.set_mode(gst_controller::InterpolationMode::Linear);
+    let (enter, leave) = clip.transition_lens();
+    for t in [0, enter, clip.duration - leave, clip.duration] {
+        let at = inpoint + clip.source_offset(t);
+        curve.set(
+            gst::ClockTime::from_nseconds(at),
+            clip.volume * clip.fade_at(t),
+        );
+    }
+    if source.set_control_source(&curve, "volume", "direct-absolute") {
+        Ok(())
+    } else {
+        Err("Cannot fade the sound".into())
+    }
 }
 
 /// Makes the GES clip that shows one title.
@@ -1482,5 +1618,146 @@ mod tests {
         assert!(f[36].1 > all / 5 && f[36].1 < all * 3 / 5, "{:?}", f[36]);
         assert_eq!(f[58].0, 0);
         assert!(f[62].0 > 100 && f[118].0 > 100, "{:?} {:?}", f[62], f[118]);
+    }
+
+    /// Exports and measures: the average brightness of every frame, and the
+    /// loudness of the sound (`BLOCKS_PER_SECOND`).
+    fn export_and_measure(m: &Model, tag: &str) -> (Vec<f64>, Waveform) {
+        let out = std::env::temp_dir().join(format!("vidcut-{tag}-{}.mp4", std::process::id()));
+        let export = Export::start(m, &out).unwrap();
+        let msg = export
+            .pipeline()
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(60),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("export finished in time");
+        assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
+        drop(export);
+        let light = look_at_frames(&out, |buf, stride, w, h| {
+            let sum: f64 = (0..h)
+                .flat_map(|y| &buf[y * stride..y * stride + w])
+                .map(|&p| p as f64)
+                .sum();
+            sum / (w * h) as f64
+        });
+        let sound = waveform(&gst::glib::filename_to_uri(&out, None).unwrap()).unwrap();
+        std::fs::remove_file(&out).ok();
+        (light, sound)
+    }
+
+    /// Fades must land at the right moment on any piece of a file and at
+    /// any speed, on picture and sound alike, with music alongside.
+    #[test]
+    fn fades_follow_the_clip_at_any_speed() {
+        use crate::model::Side;
+        let _ges = init();
+        let mut e = Engine::new();
+        for speed in [1.0, 0.5, 2.0] {
+            let mut m = Model::new();
+            let v = m.add_source(e.probe(&media("sample.mp4")).unwrap()); // 2 s, 25 fps
+            m.append(v).unwrap();
+            let id = m.append(v).unwrap();
+            // The second clip starts in the middle of the file: 2-3 s, from 1 s.
+            m.delete_range(2 * SECOND, 3 * SECOND).unwrap();
+            if speed != 1.0 {
+                m.set_speed(&[id], speed).unwrap();
+            }
+            let len = m.clip(id).unwrap().duration;
+            let plain = export_and_measure(&m, "plain");
+            m.set_transition(&[id], Side::Start, Some("fade")).unwrap();
+            m.set_transition(&[id], Side::End, Some("fade")).unwrap();
+            m.set_transition_lens(&[id], len / 2, len / 2).unwrap();
+            e.sync(&m).unwrap();
+            assert!(near(e.timeline().duration().nseconds(), m.duration()));
+            let faded = export_and_measure(&m, "faded");
+            // How much is left, at a share of the way through the clip.
+            let at = |share: f64| {
+                let t = 2.0 + len as f64 / 1e9 * share;
+                let (f, b) = ((t * 25.0) as usize, (t * BLOCKS_PER_SECOND as f64) as usize);
+                let light = (faded.0[f] - 16.0) / (plain.0[f] - 16.0);
+                let loud = |w: &Waveform| w.rms[b - 1..=b + 1].iter().sum::<f32>() as f64;
+                (light, loud(&faded.1) / loud(&plain.1))
+            };
+            for (share, want) in [(0.25, 0.5), (0.5, 1.0), (0.75, 0.5)] {
+                let (light, sound) = at(share);
+                assert!(
+                    (light - want).abs() < 0.2,
+                    "{speed}x at {share}: light {light}"
+                );
+                assert!(
+                    (sound - want).abs() < 0.2,
+                    "{speed}x at {share}: sound {sound}"
+                );
+            }
+            let last = faded.0.len() - 1;
+            assert!(
+                faded.0[50] < 30.0 && faded.0[last] < 30.0,
+                "{speed}: black ends"
+            );
+            assert!(
+                (faded.0[25] - plain.0[25]).abs() < 2.0,
+                "first clip untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn looks_and_transitions_work_on_pictures_and_music() {
+        use crate::model::Side;
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let song = m.add_source(e.probe(&media("sample.mp3")).unwrap()); // 3 s
+        let song = m.append(song).unwrap();
+        let mut ids = Vec::new();
+        for name in ["wide.jpg", "tall.png", "small.webp"] {
+            let p = m.add_source(e.probe(&media(name)).unwrap());
+            let id = m.append(p).unwrap();
+            m.set_image_length(id, SECOND).unwrap();
+            ids.push(id);
+        }
+        let plain = export_and_measure(&m, "pictures-plain");
+        m.set_look(&ids, Some("faded")).unwrap();
+        m.set_transition(&ids, Side::End, Some("circle")).unwrap();
+        m.set_transition_lens(&ids, SECOND, SECOND / 2).unwrap();
+        m.set_transition(&[song], Side::End, Some("fade")).unwrap();
+        m.set_transition_lens(&[song], SECOND, 2 * SECOND).unwrap();
+        let done = export_and_measure(&m, "pictures-done");
+        for i in 0..3 {
+            let (middle, end) = (i * 30 + 10, i * 30 + 29);
+            assert!((done.0[middle] - plain.0[middle]).abs() > 1.0, "{i}: look");
+            assert!(done.0[end] < 20.0, "{i}: {}", done.0[end]);
+        }
+        let loud = |b: usize| done.1.rms[b] / plain.1.rms[b];
+        assert!((loud(25) - 1.0).abs() < 0.1);
+        assert!((loud(100) - 0.5).abs() < 0.1, "{}", loud(100));
+    }
+
+    /// Speeding up the piece that runs to the end of the file (or the whole
+    /// file) used to be refused at about half of all places to cut.
+    #[test]
+    fn the_last_piece_of_a_file_can_change_speed() {
+        let _ges = init();
+        let mut e = Engine::new();
+        let source = e.probe(&media("sample.mp4")).unwrap();
+        for (i, speed) in [2.0, 1.5, 0.5, 0.7, 1.33, 3.3, 10.0]
+            .into_iter()
+            .cycle()
+            .take(35)
+            .enumerate()
+        {
+            let mut m = Model::new();
+            let v = m.add_source(source.clone());
+            let mut id = m.append(v).unwrap();
+            if i >= 7 {
+                id = m.split(&[], SECOND + i as Ns * 1_234_567).unwrap()[0];
+            }
+            m.set_speed(&[id], speed).unwrap();
+            let done = Engine::new().sync(&m);
+            assert!(done.is_ok(), "piece {i} at {speed}x: {done:?}");
+        }
     }
 }

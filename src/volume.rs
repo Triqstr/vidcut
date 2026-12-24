@@ -114,6 +114,9 @@ mod tests {
             speed: 1.0,
             group: None,
             volume: 1.0,
+            enter: None,
+            leave: None,
+            look: None,
         }
     }
 

@@ -1,3 +1,4 @@
+mod effects;
 mod engine;
 mod help;
 mod model;

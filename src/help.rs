@@ -232,6 +232,33 @@ Titles may overlap: they are then drawn one above the other in the track, and al
 A title stays with the picture it was put on: when you move that clip, or cut something out before it, the title moves along. A new title starts out looking like the last one you made, so a set of titles matches.",
     },
     Topic {
+        title: "Fades and effects",
+        actions: &["fade-in", "fade-out", "transition-length"],
+        body: "<b>Fade in and fade out</b>
+1. Click a clip to select it (Ctrl+click for more).
+2. Choose <b>Menu ▸ Fade in</b> (or press F). The clip starts black and silent and comes up.
+3. Choose <b>Menu ▸ Fade out</b> (or press Shift+F). It sinks to black and silence at its end.
+The two are separate: use either one, or both. A tick in the menu shows which ones the clip has; choose it again to take it away. A dark wedge at the end of the clip shows the fade.
+
+A video with its sound still attached fades both. Music on the MP3 track, or sound you separated, can be faded on its own.
+
+<b>To fade the whole video</b>, fade in the first clip and fade out the last one. <b>To go from one clip to the next</b>, give the first an end transition and the second a start transition. To fade in the middle of a clip, cut it there first.
+
+<b>Other transitions</b>
+<b>Menu ▸ Start transition</b> and <b>End transition</b> list more ways to begin and end a video or picture: fade from or to white, wipe, curtains, circle, blinds and clock. The sound fades with them. <b>None</b> removes it.
+
+<b>How long it takes</b>
+A new transition takes 1 second. Select the clip and choose <b>Menu ▸ Transition length…</b> to change it.
+
+<b>Picture look</b>
+<b>Menu ▸ Picture look</b> changes the colours of the selected videos and pictures: black and white, sepia, old film, warm, cool and more. <b>Normal</b> puts them back.
+
+<b>Good to know</b>
+• When you cut a clip, its transitions stay at the outer ends; the cut itself stays clean.
+• Titles and cover boxes don't fade with the clip under them.
+• Effects are saved with the project, and Undo works on them. Your files are never changed.",
+    },
+    Topic {
         title: "Cover boxes",
         actions: &[
             "add-box",

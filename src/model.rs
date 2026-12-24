@@ -14,6 +14,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::effects::{self, Transition};
 use crate::titles::Title;
 
 /// Time in nanoseconds.
@@ -101,6 +102,21 @@ pub struct Clip {
     /// Sound volume: 1 plays the file as it is, 2 twice as loud, 0 silent.
     #[serde(default = "normal_volume")]
     pub volume: f64,
+    /// How the clip arrives and leaves (fades and other transitions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter: Option<Transition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leave: Option<Transition>,
+    /// How the picture is coloured: the key of one of `effects::LOOKS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<String>,
+}
+
+/// The start or the end of a clip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Start,
+    End,
 }
 
 fn normal_volume() -> f64 {
@@ -117,6 +133,45 @@ pub const MAX_SPEED: f64 = 10.0;
 impl Clip {
     pub fn end(&self) -> Ns {
         self.start + self.duration
+    }
+
+    pub fn transition(&self, side: Side) -> Option<&Transition> {
+        match side {
+            Side::Start => self.enter.as_ref(),
+            Side::End => self.leave.as_ref(),
+        }
+    }
+
+    fn transition_mut(&mut self, side: Side) -> &mut Option<Transition> {
+        match side {
+            Side::Start => &mut self.enter,
+            Side::End => &mut self.leave,
+        }
+    }
+
+    /// How long the transitions at the start and end really take: on a clip
+    /// too short for both, they share it.
+    pub fn transition_lens(&self) -> (Ns, Ns) {
+        let len = |t: &Option<Transition>| t.as_ref().map_or(0, |t| t.len.min(self.duration));
+        let (a, b) = (len(&self.enter), len(&self.leave));
+        if a + b <= self.duration {
+            return (a, b);
+        }
+        let a = (a as f64 / (a + b) as f64 * self.duration as f64) as Ns;
+        (a, self.duration - a)
+    }
+
+    /// How loud the sound is `t` into the clip because of its fades, 0 to 1.
+    pub fn fade_at(&self, t: Ns) -> f64 {
+        let (a, b) = self.transition_lens();
+        let part = |t: Ns, len: Ns| {
+            if len == 0 {
+                1.0
+            } else {
+                (t as f64 / len as f64).min(1.0)
+            }
+        };
+        part(t, a).min(part(self.duration.saturating_sub(t), b))
     }
 
     /// How much of the source file this piece plays.
@@ -534,6 +589,9 @@ impl Model {
                 speed: 1.0,
                 group: None,
                 volume: 1.0,
+                enter: None,
+                leave: None,
+                look: None,
                 duration: if src.image {
                     IMAGE_DEFAULT
                 } else {
@@ -590,10 +648,20 @@ impl Model {
                 }
                 s.clips[i].linked = false;
                 let id = s.new_id();
+                // The sound keeps fading in and out along with the picture.
+                let sound = |t: &Option<Transition>| {
+                    t.as_ref().map(|t| Transition {
+                        kind: effects::FADE.into(),
+                        len: t.len,
+                    })
+                };
                 let audio = Clip {
                     id,
                     lane: Lane::Audio,
                     linked: false,
+                    enter: sound(&s.clips[i].enter),
+                    leave: sound(&s.clips[i].leave),
+                    look: None,
                     ..s.clips[i].clone()
                 };
                 s.clips.push(audio);
@@ -725,6 +793,65 @@ impl Model {
                 c.volume = volume.clamp(0.0, crate::volume::MAX_VOLUME);
             }
             Ok(())
+        })
+    }
+
+    /// Gives clips a transition (a key of `effects::TRANSITIONS`) at their
+    /// start or end, or takes it away. One that was there keeps its length.
+    /// Sound on its own can only fade.
+    pub fn set_transition(
+        &mut self,
+        ids: &[u64],
+        side: Side,
+        kind: Option<&str>,
+    ) -> EditResult<()> {
+        self.edit(|s| {
+            let mut found = false;
+            for c in s.clips.iter_mut().filter(|c| ids.contains(&c.id)) {
+                found = true;
+                let only_sound = c.lane != Lane::Video;
+                let slot = c.transition_mut(side);
+                *slot = kind.map(|kind| Transition {
+                    kind: if only_sound { effects::FADE } else { kind }.into(),
+                    len: slot.as_ref().map_or(effects::DEFAULT_LEN, |t| t.len),
+                });
+            }
+            found.then_some(()).ok_or("Select a clip first.".into())
+        })
+    }
+
+    /// Changes how long the clips' transitions take, where they have one.
+    pub fn set_transition_lens(&mut self, ids: &[u64], enter: Ns, leave: Ns) -> EditResult<()> {
+        self.edit(|s| {
+            let mut found = false;
+            for c in s.clips.iter_mut().filter(|c| ids.contains(&c.id)) {
+                for (side, len) in [(Side::Start, enter), (Side::End, leave)] {
+                    if let Some(t) = c.transition_mut(side) {
+                        t.len = len.clamp(effects::MIN_LEN, effects::MAX_LEN);
+                        found = true;
+                    }
+                }
+            }
+            found
+                .then_some(())
+                .ok_or("Give the clip a fade or transition first.".into())
+        })
+    }
+
+    /// Gives videos and pictures a look (a key of `effects::LOOKS`), or
+    /// takes it away.
+    pub fn set_look(&mut self, ids: &[u64], look: Option<&str>) -> EditResult<()> {
+        self.edit(|s| {
+            let mut found = false;
+            for c in s.clips.iter_mut() {
+                if ids.contains(&c.id) && c.lane == Lane::Video {
+                    c.look = look.map(Into::into);
+                    found = true;
+                }
+            }
+            found
+                .then_some(())
+                .ok_or("Select a video or picture first.".into())
         })
     }
 
@@ -964,9 +1091,12 @@ impl Model {
                     });
                 } else {
                     // The clip overlaps the range: keep what is left on each side.
+                    // Transitions stay at its ends, not at the join in the middle.
+                    let both = c.start + MIN_LEN <= a && b + MIN_LEN <= c.end();
                     if c.start + MIN_LEN <= a {
                         out.push(Clip {
                             duration: a - c.start,
+                            leave: c.leave.clone().filter(|_| !both),
                             ..c.clone()
                         });
                     }
@@ -977,6 +1107,7 @@ impl Model {
                             start: a,
                             inpoint: c.inpoint + c.source_offset(b - c.start),
                             duration: c.end() - b,
+                            enter: c.enter.clone().filter(|_| !both),
                             ..c
                         });
                     }
@@ -1128,9 +1259,12 @@ fn split_in(s: &mut State, ids: &[u64], at: Ns) -> EditResult<Vec<u64>> {
             start: at,
             inpoint: left.inpoint + left.source_offset(cut),
             duration: left.duration - cut,
+            enter: None,
             ..left.clone()
         };
         left.duration = cut;
+        // No transition at the cut: only at the ends of the old clip.
+        left.leave = None;
         s.clips.push(right);
         new_ids.push(id);
     }
@@ -1949,5 +2083,73 @@ mod tests {
         let json = r#"{"id":1,"source":0,"lane":"Video","linked":true,"start":0,"inpoint":0,"duration":5}"#;
         let c: Clip = serde_json::from_str(json).unwrap();
         assert_eq!(c.speed, 1.0);
+    }
+
+    #[test]
+    fn fades_belong_to_the_ends_of_a_clip() {
+        let (mut m, id) = one_video();
+        m.set_transition(&[id], Side::Start, Some("circle"))
+            .unwrap();
+        m.set_transition(&[id], Side::End, Some("fade")).unwrap();
+        m.set_transition_lens(&[id], 2 * S, 4 * S).unwrap();
+        m.set_look(&[id], Some("bw")).unwrap();
+        // Changing the kind keeps the length.
+        m.set_transition(&[id], Side::Start, Some("wipe")).unwrap();
+        let c = m.clip(id).unwrap();
+        assert_eq!(c.enter.as_ref().unwrap().kind, "wipe");
+        assert_eq!(c.transition_lens(), (2 * S, 4 * S));
+        assert_eq!(
+            (c.fade_at(S), c.fade_at(5 * S), c.fade_at(8 * S)),
+            (0.5, 1.0, 0.5)
+        );
+
+        // They are saved with the project.
+        let json = serde_json::to_string(&m.to_file()).unwrap();
+        let back = Model::from_file(&serde_json::from_str(&json).unwrap(), m.sources.clone());
+        assert_eq!(back.unwrap().clips(), m.clips());
+
+        // A cut in the middle gets no fades; both pieces keep the look.
+        let right = m.split(&[], 5 * S).unwrap()[0];
+        let ends = |m: &Model, id| {
+            let c = m.clip(id).unwrap();
+            (c.enter.is_some(), c.leave.is_some())
+        };
+        assert_eq!(
+            (ends(&m, id), ends(&m, right)),
+            ((true, false), (false, true))
+        );
+        assert_eq!(m.clip(right).unwrap().look.as_deref(), Some("bw"));
+        m.undo();
+
+        // Removing the middle does the same; trimming an end keeps its fade.
+        m.delete_range(4 * S, 5 * S).unwrap();
+        let right = m.clips()[1].id;
+        assert_eq!(
+            (ends(&m, id), ends(&m, right)),
+            ((true, false), (false, true))
+        );
+        m.undo();
+        m.delete_range(8 * S, 10 * S).unwrap();
+        assert_eq!(ends(&m, id), (true, true));
+        m.delete_range(0, 5 * S).unwrap();
+        assert_eq!(ends(&m, id), (true, true));
+        // Too short for both now (3 s for 2 + 4): they share it.
+        assert_eq!(
+            m.clip(id).unwrap().transition_lens(),
+            (12 * S / 10, 18 * S / 10)
+        );
+
+        // Separated sound fades too, but plainly.
+        let sound = m.ungroup(&[id]).unwrap()[0];
+        let c = m.clip(sound).unwrap();
+        assert_eq!(c.enter.as_ref().unwrap().kind, "fade");
+        assert!(c.look.is_none());
+        m.set_transition(&[sound], Side::End, Some("circle"))
+            .unwrap();
+        assert_eq!(m.clip(sound).unwrap().leave.as_ref().unwrap().kind, "fade");
+        assert!(m.set_look(&[sound], Some("bw")).is_err());
+        m.set_transition(&[sound], Side::End, None).unwrap();
+        assert_eq!(ends(&m, sound), (true, false));
+        assert_eq!(ends(&m, id), (true, true), "the picture is left alone");
     }
 }

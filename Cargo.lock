@@ -1266,7 +1266,7 @@ checksum = "0d4a1f349e2ec5ca1ec3dcaa1baae4dac542a45b9d7ea1778f88ab1ed96e48c9"
 
 [[package]]
 name = "vidcut"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "gst-plugin-gtk4",
  "gstreamer",
@@ -1274,6 +1274,7 @@ dependencies = [
  "gstreamer-controller",
  "gstreamer-editing-services",
  "gstreamer-pbutils",
+ "gstreamer-video",
  "gtk4",
  "pangocairo",
  "serde",

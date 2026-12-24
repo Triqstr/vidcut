@@ -10,12 +10,14 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use crate::engine::{self, Engine};
-use crate::model::{EditResult, MAX_SPEED, MIN_SPEED, Model, Ns, SECOND, format_time};
+use crate::model::{EditResult, MAX_SPEED, MIN_SPEED, Model, Ns, SECOND, Side, format_time};
 use crate::timeline_view::{self as tv, Hit, ViewState};
 use crate::volume;
 
 #[path = "window_boxes.rs"]
 mod boxes;
+#[path = "window_effects.rs"]
+mod effects_menu;
 #[path = "window_files.rs"]
 mod files;
 #[path = "window_titles.rs"]
@@ -41,6 +43,8 @@ pub struct VidCutWindow {
 
 struct Inner {
     window: gtk::ApplicationWindow,
+    /// The drop-down menu with the commands that have no button.
+    menu: gtk::MenuButton,
     engine: RefCell<Engine>,
     model: RefCell<Model>,
     view: RefCell<ViewState>,
@@ -146,6 +150,9 @@ pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("add-title", &["t"], |w| w.add_title()),
     ("edit-title", &[], |w| w.edit_title()),
     ("delete-title", &[], |w| w.delete_title()),
+    ("fade-in", &["f"], |w| w.toggle_fade(Side::Start)),
+    ("fade-out", &["<Shift>f"], |w| w.toggle_fade(Side::End)),
+    ("transition-length", &[], |w| w.choose_transition_length()),
     ("help", &["F1"], |w| {
         crate::help::show(w.inner.window.upcast_ref(), 0)
     }),
@@ -194,7 +201,8 @@ impl VidCutWindow {
             "vc.import",
             "Add MP4 video, MP3 audio or JPG/PNG/WebP pictures (Ctrl+I)",
         ));
-        header.pack_start(&menu_button());
+        let menu = menu_button();
+        header.pack_start(&menu);
         header.pack_start(&crate::help::menu_button());
         header.pack_start(&settings_button());
         header.pack_start(&text_button(
@@ -319,6 +327,7 @@ impl VidCutWindow {
         let area = gtk::DrawingArea::new();
         area.set_content_height(tv::height());
         area.set_content_width(800);
+        area.set_focusable(true);
         let scroller = gtk::ScrolledWindow::builder()
             .child(&area)
             .hscrollbar_policy(gtk::PolicyType::Automatic)
@@ -368,6 +377,7 @@ impl VidCutWindow {
         let this = VidCutWindow {
             inner: Rc::new(Inner {
                 window,
+                menu,
                 engine: RefCell::new(engine),
                 model: RefCell::new(Model::new()),
                 view: RefCell::new(ViewState::default()),
@@ -399,6 +409,20 @@ impl VidCutWindow {
         this.connect_timeline();
         this.connect_boxes();
         this.connect_misc();
+        // Choosing from a submenu left the keyboard inside the closed menu, so
+        // the shortcuts stopped working: hand it back to the timeline.
+        if let Some(popover) = this.inner.menu.popover() {
+            let w = this.weak();
+            popover.connect_closed(move |_| {
+                // Once the menu has finished closing.
+                let w = w.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(this) = Self::from_weak(&w) {
+                        this.inner.area.grab_focus();
+                    }
+                });
+            });
+        }
         this.update_actions();
         this
     }
@@ -422,7 +446,11 @@ impl VidCutWindow {
         let shortcuts = gtk::ShortcutController::new();
         shortcuts.set_propagation_phase(gtk::PropagationPhase::Capture);
         for &(name, accels, handler) in ACTIONS {
-            let action = gio::SimpleAction::new(name, None);
+            let action = if effects_menu::TICKS.iter().any(|t| t.0 == name) {
+                gio::SimpleAction::new_stateful(name, None, &false.to_variant())
+            } else {
+                gio::SimpleAction::new(name, None)
+            };
             let w = self.weak();
             action.connect_activate(move |_, _| {
                 if let Some(this) = Self::from_weak(&w) {
@@ -437,6 +465,7 @@ impl VidCutWindow {
                 ));
             }
         }
+        self.connect_effects();
         // Help ▸ topic: opens the help window at that topic.
         let topic = gio::SimpleAction::new("help-topic", Some(glib::VariantTy::UINT32));
         let w = self.weak();
@@ -1629,6 +1658,7 @@ impl VidCutWindow {
         enable("delete-range", view.marked_range().is_some());
         enable("undo", model.can_undo());
         enable("redo", model.can_redo());
+        self.update_effect_actions();
     }
 
     /// Click picks a clip and the rest of its group; Ctrl+click adds or
@@ -1996,14 +2026,17 @@ impl VidCutWindow {
     }
 }
 
+/// A menu entry that shows its key.
+fn menu_item(label: &str, action: &str, accel: &str) -> gio::MenuItem {
+    let item = gio::MenuItem::new(Some(label), Some(action));
+    item.set_attribute_value("accel", Some(&accel.to_variant()));
+    item
+}
+
 /// The drop-down menu for commands that have no button of their own.
 /// It scrolls when it is taller than the window.
 fn menu_button() -> gtk::MenuButton {
-    let item = |label: &str, action: &str, accel: &str| {
-        let item = gio::MenuItem::new(Some(label), Some(action));
-        item.set_attribute_value("accel", Some(&accel.to_variant()));
-        item
-    };
+    let item = menu_item;
     let groups = gio::Menu::new();
     groups.append_item(&item(
         "Group selected clips",
@@ -2025,6 +2058,7 @@ fn menu_button() -> gtk::MenuButton {
     titles.append(Some("Change title…"), Some("vc.edit-title"));
     titles.append_item(&item("Delete title", "vc.delete-title", "Delete"));
     menu.append_section(Some("Titles"), &titles);
+    menu.append_section(Some("Fades and effects"), &effects_menu::menu_section());
     menu.append_section(Some("Groups"), &groups);
     menu.append_section(Some("Sound"), &sound);
     let boxes = gio::Menu::new();
