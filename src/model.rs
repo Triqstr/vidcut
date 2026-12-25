@@ -10,11 +10,13 @@
 //! - Audio: sound that was separated from a video with Ungroup.
 //! - Music: MP3 files.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::effects::{self, Transition};
+use crate::speech::{self, Gains, Span};
 use crate::titles::Title;
 
 /// Time in nanoseconds.
@@ -110,6 +112,14 @@ pub struct Clip {
     /// How the picture is coloured: the key of one of `effects::LOOKS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<String>,
+    /// Music that goes down while someone talks on another track: its
+    /// volume then, from 0 to 1. None: it doesn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub under_speech: Option<f64>,
+    /// "Zoom and crop": the part of the clip's own picture that fills the
+    /// screen (see `crop.rs`). None: the whole picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<Rect>,
 }
 
 /// The start or the end of a clip.
@@ -240,8 +250,8 @@ fn shown() -> bool {
     true
 }
 
-/// A box's place and size, as fractions of the picture.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A place and size on the picture, as fractions of it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
@@ -482,6 +492,9 @@ impl State {
 #[derive(Default)]
 pub struct Model {
     pub sources: Vec<Source>,
+    /// Where someone talks in each file (by position in `sources`), once
+    /// its sound has been read. Not part of the edit, so not undone.
+    speech: BTreeMap<usize, Vec<Span>>,
     state: State,
     undo: Vec<State>,
     redo: Vec<State>,
@@ -592,6 +605,8 @@ impl Model {
                 enter: None,
                 leave: None,
                 look: None,
+                under_speech: None,
+                crop: None,
                 duration: if src.image {
                     IMAGE_DEFAULT
                 } else {
@@ -662,6 +677,7 @@ impl Model {
                     enter: sound(&s.clips[i].enter),
                     leave: sound(&s.clips[i].leave),
                     look: None,
+                    crop: None,
                     ..s.clips[i].clone()
                 };
                 s.clips.push(audio);
@@ -796,6 +812,89 @@ impl Model {
         })
     }
 
+    /// The music that "Lower music under speech" is about: the selected
+    /// clips on the MP3 track, or with none selected, everything there. A
+    /// selected clip on the Audio track is only meant when there is no MP3
+    /// track to lower: it is more likely the speech, just dragged there.
+    pub fn music(&self, selected: &[u64]) -> Vec<u64> {
+        let pick = |f: &dyn Fn(&Clip) -> bool| -> Vec<u64> {
+            let clips = self.clips().iter().filter(|c| f(c));
+            clips.map(|c| c.id).collect()
+        };
+        let on = |lane| pick(&|c| selected.contains(&c.id) && c.lane == lane);
+        [
+            on(Lane::Music),
+            pick(&|c| c.lane == Lane::Music),
+            on(Lane::Audio),
+        ]
+        .into_iter()
+        .find(|ids| !ids.is_empty())
+        .unwrap_or_default()
+    }
+
+    /// Makes clips go down to `low` (0 to 1) while someone talks on another
+    /// track, or stop doing that.
+    pub fn set_under_speech(&mut self, ids: &[u64], low: Option<f64>) -> EditResult<()> {
+        self.edit(|s| {
+            let mut found = false;
+            for c in s.clips.iter_mut() {
+                if ids.contains(&c.id) && c.lane != Lane::Video {
+                    c.under_speech = low.map(|l| l.clamp(0.0, 1.0));
+                    found = true;
+                }
+            }
+            found
+                .then_some(())
+                .ok_or("Add some music (MP3) first.".into())
+        })
+    }
+
+    /// Remembers where someone talks in a file. Returns whether that
+    /// changes how any music plays.
+    pub fn set_speech(&mut self, source: usize, spans: Vec<Span>) -> bool {
+        let all = |m: &Model| -> Vec<Option<Gains>> {
+            m.clips().iter().map(|c| m.music_gains(c)).collect()
+        };
+        let before = all(self);
+        self.speech.insert(source, spans);
+        before != all(self)
+    }
+
+    /// The clips that make `music` go down when someone talks in them: those
+    /// with sound on the other sound track, unless they are such music too.
+    fn talkers<'a>(&'a self, music: &'a Clip) -> impl Iterator<Item = &'a Clip> {
+        self.clips().iter().filter(move |c| {
+            c.under_speech.is_none()
+                && c.volume > 0.0
+                && !c.in_lane(music.lane)
+                && self.has_sound(c.id)
+        })
+    }
+
+    /// How the volume of `music` follows the talking. None when it doesn't
+    /// have to, or nobody talks near it.
+    pub fn music_gains(&self, music: &Clip) -> Option<Gains> {
+        let low = music.under_speech?;
+        let talk = self
+            .talkers(music)
+            .filter_map(|c| Some(speech::on_timeline(c, self.speech.get(&c.source)?)))
+            .flatten()
+            .collect();
+        speech::gains(music, talk, low)
+    }
+
+    /// False while music has to follow the talking in a file whose sound
+    /// has not been read yet.
+    pub fn speech_ready(&self) -> bool {
+        self.clips()
+            .iter()
+            .filter(|c| c.under_speech.is_some())
+            .all(|music| {
+                self.talkers(music)
+                    .all(|c| self.speech.contains_key(&c.source))
+            })
+    }
+
     /// Gives clips a transition (a key of `effects::TRANSITIONS`) at their
     /// start or end, or takes it away. One that was there keeps its length.
     /// Sound on its own can only fade.
@@ -835,6 +934,23 @@ impl Model {
             found
                 .then_some(())
                 .ok_or("Give the clip a fade or transition first.".into())
+        })
+    }
+
+    /// Makes a part of the clips' picture fill the screen, or shows the
+    /// whole picture again.
+    pub fn set_crop(&mut self, ids: &[u64], crop: Option<Rect>) -> EditResult<()> {
+        self.edit(|s| {
+            let mut found = false;
+            for c in s.clips.iter_mut() {
+                if ids.contains(&c.id) && c.lane == Lane::Video {
+                    c.crop = crop.map(Rect::clamped);
+                    found = true;
+                }
+            }
+            found
+                .then_some(())
+                .ok_or("Select a video or picture first.".into())
         })
     }
 
@@ -966,6 +1082,21 @@ impl Model {
     /// Moves clips along the timeline by `delta` nanoseconds (negative = left).
     /// They keep their tracks; a linked video's sound moves with it.
     pub fn move_clips(&mut self, ids: &[u64], delta: i64) -> EditResult<()> {
+        self.place_clips(ids, delta, None)
+    }
+
+    /// True when the clips are sound on its own, which can go on the Audio
+    /// track or the MP3 track.
+    pub fn can_change_track(&self, ids: &[u64]) -> bool {
+        let mut clips = self.clips().iter().filter(|c| ids.contains(&c.id));
+        !ids.is_empty() && clips.all(|c| c.lane != Lane::Video)
+    }
+
+    /// Moves clips by `delta`, and to another track when `lane` is given.
+    pub fn place_clips(&mut self, ids: &[u64], delta: i64, lane: Option<Lane>) -> EditResult<()> {
+        if lane.is_some_and(|l| l == Lane::Video) || lane.is_some() && !self.can_change_track(ids) {
+            return Err("Only sound can go on the Audio and MP3 tracks.".into());
+        }
         let earliest = self
             .state
             .clips
@@ -976,15 +1107,34 @@ impl Model {
             .ok_or("Select a clip to move first.")?;
         // Nothing goes before the start of the timeline.
         let delta = delta.max(-(earliest as i64));
-        if delta == 0 {
+        let moves = |c: &Clip| ids.contains(&c.id) && lane.is_some_and(|l| l != c.lane);
+        if delta == 0 && !self.clips().iter().any(moves) {
             return Err("The clip did not move.".into());
         }
         self.edit(|s| {
             for c in s.clips.iter_mut().filter(|c| ids.contains(&c.id)) {
                 c.start = (c.start as i64 + delta) as Ns;
+                if let Some(lane) = lane.filter(|&l| l != c.lane) {
+                    c.lane = lane;
+                    // On the Audio track it is the speech, not the music.
+                    c.under_speech = None;
+                }
             }
             if s.is_valid() {
-                Ok(())
+                return Ok(());
+            }
+            let on_video_sound = lane == Some(Lane::Audio)
+                && s.clips.iter().filter(|c| c.linked).any(|v| {
+                    let mut moved = s.clips.iter().filter(|c| ids.contains(&c.id));
+                    moved.any(|c| c.start < v.end() && v.start < c.end())
+                });
+            if on_video_sound {
+                Err(
+                    "The video's own sound is already there. To put this in its place: click the \
+                     video, press U to separate its sound, click the sound and press Delete. Then \
+                     drag again."
+                        .into(),
+                )
             } else {
                 Err("Another clip is in the way. Move or delete it first.".into())
             }
@@ -1141,6 +1291,10 @@ pub struct ProjectFile {
     pub boxes: Vec<CoverBox>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub titles: Vec<Title>,
+    /// Where someone talks in each file, so music goes down right after
+    /// opening, before the sound has been read again. Only kept when used.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub speech: BTreeMap<usize, Vec<Span>>,
 }
 
 pub const PROJECT_FORMAT: &str = "vidcut-project";
@@ -1156,6 +1310,11 @@ impl Model {
             clips: self.state.clips.clone(),
             boxes: self.state.boxes.clone(),
             titles: self.state.titles.clone(),
+            speech: if self.clips().iter().any(|c| c.under_speech.is_some()) {
+                self.speech.clone()
+            } else {
+                BTreeMap::new()
+            },
         }
     }
 
@@ -1185,6 +1344,8 @@ impl Model {
             }
             c.speed = c.speed.clamp(MIN_SPEED, MAX_SPEED);
             c.volume = c.volume.clamp(0.0, crate::volume::MAX_VOLUME);
+            c.under_speech = c.under_speech.map(|l| l.clamp(0.0, 1.0));
+            c.crop = c.crop.map(Rect::clamped);
             c.duration = c
                 .duration
                 .min(((src.duration - c.inpoint) as f64 / c.speed) as Ns);
@@ -1211,8 +1372,14 @@ impl Model {
             return Err("The project has clips on top of each other.".into());
         }
         state.sort();
+        let mut speech = file.speech.clone();
+        speech.retain(|&i, spans| {
+            let end = sources.get(i).map_or(0, |s| s.duration + SECOND);
+            spans.iter().all(|&(a, b)| a < b && b <= end)
+        });
         Ok(Model {
             sources,
+            speech,
             state,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -2151,5 +2318,125 @@ mod tests {
         m.set_transition(&[sound], Side::End, None).unwrap();
         assert_eq!(ends(&m, sound), (true, false));
         assert_eq!(ends(&m, id), (true, true), "the picture is left alone");
+    }
+
+    #[test]
+    fn a_crop_is_kept_through_cuts_and_saving() {
+        let (mut m, id) = one_video();
+        let part = Rect {
+            x: 0.5,
+            y: 0.25,
+            w: 0.5,
+            h: 0.5,
+        };
+        m.set_crop(&[id], Some(part)).unwrap();
+        let right = m.split(&[], 5 * S).unwrap()[0];
+        assert_eq!(m.clip(right).unwrap().crop, Some(part));
+        // Each piece can have its own.
+        m.set_crop(&[right], None).unwrap();
+        assert_eq!(m.clip(id).unwrap().crop, Some(part));
+        assert!(m.clip(right).unwrap().crop.is_none());
+
+        let json = serde_json::to_string(&m.to_file()).unwrap();
+        let back = Model::from_file(&serde_json::from_str(&json).unwrap(), m.sources.clone());
+        assert_eq!(back.unwrap().clips(), m.clips());
+
+        // Sound has no picture to crop.
+        let sound = m.ungroup(&[id]).unwrap()[0];
+        assert!(m.clip(sound).unwrap().crop.is_none());
+        assert!(m.set_crop(&[sound], Some(part)).is_err());
+    }
+
+    #[test]
+    fn music_follows_the_talking_through_edits() {
+        let mut m = Model::new();
+        let v = m.add_source(source("talk.mp4", 20, true, true));
+        let s = m.add_source(source("song.mp3", 60, false, true));
+        let video = m.append(v).unwrap();
+        let song = m.append(s).unwrap();
+        assert!(m.speech_ready(), "nothing has to follow");
+        // Nothing selected, or only the video: the music track.
+        assert_eq!(m.music(&[]), [song]);
+        assert_eq!(m.music(&[video]), [song]);
+        m.set_under_speech(&[song], Some(0.25)).unwrap();
+        assert!(m.set_under_speech(&[video], Some(0.25)).is_err());
+        assert!(!m.speech_ready());
+        assert!(m.set_speech(v, vec![(5 * SECOND, 8 * SECOND)]));
+        assert!(!m.set_speech(v, vec![(5 * SECOND, 8 * SECOND)]));
+        // Singing in the song itself changes nothing.
+        assert!(!m.set_speech(s, vec![(0, 60 * SECOND)]));
+        assert!(m.speech_ready());
+        let gain = |m: &Model, secs: u64| {
+            let c = m.clip(song).unwrap();
+            m.music_gains(c)
+                .map_or(1.0, |g| speech::at(&g, secs * SECOND))
+        };
+        assert_eq!([2, 6, 12].map(|t| gain(&m, t)), [1.0, 0.25, 1.0]);
+        // The video moves, and the dip with it.
+        m.move_clips(&[video], 5 * SECOND as i64).unwrap();
+        assert_eq!([6, 11, 17].map(|t| gain(&m, t)), [1.0, 0.25, 1.0]);
+        // Separated sound still counts; muted sound doesn't.
+        m.ungroup(&[video]).unwrap();
+        assert_eq!(gain(&m, 11), 0.25);
+        let sound = m.clips().iter().find(|c| c.lane == Lane::Audio).unwrap().id;
+        m.set_volumes(&[(sound, 0.0)]).unwrap();
+        assert_eq!(gain(&m, 11), 1.0);
+        m.undo();
+        // Saved, and it works as soon as it is opened.
+        let json = serde_json::to_string(&m.to_file()).unwrap();
+        let file: ProjectFile = serde_json::from_str(&json).unwrap();
+        let back = Model::from_file(&file, m.sources.clone()).unwrap();
+        assert_eq!(gain(&back, 11), 0.25);
+        assert!(back.speech_ready());
+        // Off again.
+        m.set_under_speech(&[song], None).unwrap();
+        assert_eq!(gain(&m, 11), 1.0);
+        assert!(m.to_file().speech.is_empty());
+    }
+
+    #[test]
+    fn speech_mp3_goes_to_the_audio_track() {
+        const S: i64 = SECOND as i64;
+        let mut m = Model::new();
+        let v = m.add_source(source("a.mp4", 20, true, true));
+        let sp = m.add_source(source("speech.mp3", 5, false, true));
+        let mu = m.add_source(source("music.mp3", 30, false, true));
+        let video = m.append(v).unwrap();
+        let speech = m.append(sp).unwrap(); // 0-5
+        let music = m.append(mu).unwrap(); // 5-35
+        // Turned on for the whole MP3 track before the speech is moved.
+        m.set_under_speech(&m.music(&[]), Some(0.25)).unwrap();
+        // The video's own sound is in the way: says so, nothing changes.
+        let err = m.place_clips(&[speech], 0, Some(Lane::Audio)).unwrap_err();
+        assert!(err.contains("video's own sound"), "{err}");
+        assert_eq!(m.clip(speech).unwrap().lane, Lane::Music);
+        // A video can't go there, on its own or along with sound.
+        assert!(!m.can_change_track(&[video, speech]) && !m.can_change_track(&[]));
+        assert!(m.place_clips(&[video], 0, Some(Lane::Audio)).is_err());
+        // Without that sound there is room, also when it moves in time.
+        let sound = m.ungroup(&[video]).unwrap();
+        let err = m.place_clips(&[speech], 0, Some(Lane::Audio)).unwrap_err();
+        assert!(err.contains("in the way"), "{err}");
+        m.delete(&sound).unwrap();
+        m.place_clips(&[speech], 3 * S, Some(Lane::Audio)).unwrap();
+        assert_eq!(spans(&m, Lane::Audio), [(3, 8)]);
+        assert_eq!(spans(&m, Lane::Music), [(5, 35)]);
+        // It is the speech now, and the music follows it, even when the
+        // speech is what's selected.
+        m.move_clips(&[music], -5 * S).unwrap();
+        assert_eq!(m.music(&[speech]), [music]);
+        m.set_speech(sp, vec![(0, 5 * SECOND)]);
+        let gains = m.music_gains(m.clip(music).unwrap()).unwrap();
+        assert_eq!(speech::at(&gains, 5 * SECOND), 0.25);
+        // Saved and opened again; back down only where there is room.
+        let back = Model::from_file(&m.to_file(), m.sources.clone()).unwrap();
+        assert_eq!(back.clips(), m.clips());
+        assert!(m.place_clips(&[speech], 0, Some(Lane::Music)).is_err());
+        m.place_clips(&[speech], 30 * S, Some(Lane::Music)).unwrap();
+        assert_eq!(spans(&m, Lane::Music), [(0, 30), (33, 38)]);
+        // Dropping it on the track it is on is not a change.
+        assert!(m.place_clips(&[speech], 0, Some(Lane::Music)).is_err());
+        m.undo();
+        assert_eq!(m.clip(speech).unwrap().lane, Lane::Audio);
     }
 }

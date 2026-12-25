@@ -1,7 +1,9 @@
+mod crop;
 mod effects;
 mod engine;
 mod help;
 mod model;
+mod speech;
 mod timeline_view;
 mod titles;
 mod update;

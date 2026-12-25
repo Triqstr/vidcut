@@ -117,6 +117,8 @@ mod tests {
             enter: None,
             leave: None,
             look: None,
+            under_speech: None,
+            crop: None,
         }
     }
 

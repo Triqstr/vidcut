@@ -10,18 +10,22 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use crate::engine::{self, Engine};
-use crate::model::{EditResult, MAX_SPEED, MIN_SPEED, Model, Ns, SECOND, Side, format_time};
+use crate::model::{EditResult, Lane, MAX_SPEED, MIN_SPEED, Model, Ns, SECOND, Side, format_time};
 use crate::timeline_view::{self as tv, Hit, ViewState};
 use crate::volume;
 
 #[path = "window_boxes.rs"]
 mod boxes;
+#[path = "window_crop.rs"]
+mod crop_window;
 #[path = "window_effects.rs"]
 mod effects_menu;
 #[path = "window_files.rs"]
 mod files;
 #[path = "window_fullscreen.rs"]
 mod full_screen;
+#[path = "window_speech.rs"]
+mod speech_window;
 #[path = "window_titles.rs"]
 mod title_window;
 #[path = "window_update.rs"]
@@ -129,6 +133,7 @@ pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("volume-ref", &[], |w| w.set_volume_ref()),
     ("match-volume", &[], |w| w.match_volume()),
     ("volume", &["v"], |w| w.choose_volume()),
+    ("under-speech", &[], |w| w.choose_under_speech()),
     ("ungroup-clips", &["<Control><Shift>g"], |w| {
         w.ungroup_clips()
     }),
@@ -176,6 +181,7 @@ pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("delete-title", &[], |w| w.delete_title()),
     ("fade-in", &["f"], |w| w.toggle_fade(Side::Start)),
     ("fade-out", &["<Shift>f"], |w| w.toggle_fade(Side::End)),
+    ("crop", &["z"], |w| w.choose_crop()),
     ("transition-length", &[], |w| w.choose_transition_length()),
     ("help", &["F1"], |w| {
         crate::help::show(w.inner.window.upcast_ref(), 0)
@@ -615,7 +621,7 @@ impl VidCutWindow {
             }
         });
         let w = self.weak();
-        drag.connect_drag_update(move |_, dx, _| {
+        drag.connect_drag_update(move |_, dx, dy| {
             let Some(this) = Self::from_weak(&w) else {
                 return;
             };
@@ -670,9 +676,17 @@ impl VidCutWindow {
                         .unwrap_or(0)
                 };
                 let delta = delta.max(-(first as i64));
-                this.inner.view.borrow_mut().moving = Some((ids, delta));
+                // Sound on its own can go to the other sound track.
+                let track = tv::dragged_to(y, y + dy)
+                    .filter(|_| this.inner.model.borrow().can_change_track(&ids));
+                {
+                    let mut view = this.inner.view.borrow_mut();
+                    view.moving = Some((ids, delta));
+                    view.moving_to = track;
+                }
+                let to = track.map_or(String::new(), |l| format!(" to the {} track", l.name()));
                 this.set_status(&format!(
-                    "Moving: starts at {}. Let go to drop it there.",
+                    "Moving{to}: starts at {}. Let go to drop it there.",
                     format_time((first as i64 + delta) as Ns)
                 ));
                 this.inner.area.queue_draw();
@@ -688,9 +702,13 @@ impl VidCutWindow {
             };
             this.inner.scrub_from.set(None);
             this.drop_title();
-            let (resized, moved) = {
+            let (resized, moved, track) = {
                 let mut view = this.inner.view.borrow_mut();
-                (view.resize.take(), view.moving.take())
+                (
+                    view.resize.take(),
+                    view.moving.take(),
+                    view.moving_to.take(),
+                )
             };
             if let Some((id, len)) = resized {
                 let changed = this
@@ -707,9 +725,17 @@ impl VidCutWindow {
                 }
             }
             if let Some((ids, delta)) = moved
-                && delta != 0
+                && (delta != 0 || track.is_some())
             {
-                this.run_edit("Moved.", |m, _| m.move_clips(&ids, delta));
+                let done = match track {
+                    Some(Lane::Audio) => {
+                        "Moved to the Audio track. If this is speech, Menu ▸ Lower music under \
+                         speech… makes the music on the MP3 track quieter under it."
+                    }
+                    Some(_) => "Moved to the MP3 track.",
+                    None => "Moved.",
+                };
+                this.run_edit(done, |m, _| m.place_clips(&ids, delta, track));
             }
             this.inner.area.queue_draw();
         });
@@ -731,7 +757,8 @@ impl VidCutWindow {
                 || tv::image_edge_at(&model, &view, x, y).is_some()
             {
                 Some("ew-resize")
-            } else if view.moving.as_ref().is_some_and(|(_, d)| *d != 0) {
+            } else if view.moving_to.is_some() || view.moving.as_ref().is_some_and(|(_, d)| *d != 0)
+            {
                 Some("grabbing")
             } else if matches!(tv::hit(&model, &view, x, y), Hit::Clip(_) | Hit::Title(_)) {
                 Some("grab")
@@ -921,6 +948,7 @@ impl VidCutWindow {
     /// Reads the sound in the background and draws it when ready.
     fn load_waveform(&self, index: usize, uri: String) {
         let w = self.weak();
+        let of = uri.clone();
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking(move || engine::waveform(&uri)).await;
             let Some(this) = Self::from_weak(&w) else {
@@ -928,6 +956,19 @@ impl VidCutWindow {
             };
             match result {
                 Ok(Ok(peaks)) => {
+                    // Another project may have been opened meanwhile.
+                    let same = |s: &crate::model::Source| s.uri == of;
+                    if !this
+                        .inner
+                        .model
+                        .borrow()
+                        .sources
+                        .get(index)
+                        .is_some_and(same)
+                    {
+                        return;
+                    }
+                    this.heard(index, &peaks);
                     this.inner
                         .view
                         .borrow_mut()
@@ -935,7 +976,11 @@ impl VidCutWindow {
                         .insert(index, Rc::new(peaks));
                     this.inner.area.queue_draw();
                 }
-                Ok(Err(e)) => eprintln!("vidcut: no waveform: {e}"),
+                Ok(Err(e)) => {
+                    eprintln!("vidcut: no waveform: {e}");
+                    // Nothing to follow, rather than waiting for ever.
+                    this.heard(index, &volume::Waveform::default());
+                }
                 Err(_) => eprintln!("vidcut: waveform reader stopped"),
             }
         });
@@ -1531,8 +1576,13 @@ impl VidCutWindow {
 
     /// Brings playback and the timeline in line with the model after any change.
     fn after_edit(&self) {
-        let inner = &self.inner;
         self.set_dirty(true);
+        self.refresh();
+    }
+
+    /// The same for something that is not a change to save.
+    fn refresh(&self) {
+        let inner = &self.inner;
         if inner.settling.get() && inner.started.get() && !inner.model.borrow().is_empty() {
             // The preview is still busy with the last change (for example when
             // a key is held down). Show the edit now; the preview catches up
@@ -1641,6 +1691,7 @@ impl VidCutWindow {
         ] {
             enable(name, has);
         }
+        enable("crop", model.clips().iter().any(|c| c.lane == Lane::Video));
         enable("export", has && inner.export.borrow().is_none());
         enable("ungroup", linked);
         enable("group-clips", model.can_group(&view.selection));
@@ -1660,6 +1711,7 @@ impl VidCutWindow {
         let sound = view.selection.iter().any(|&id| model.has_sound(id));
         enable("volume-ref", sound);
         enable("volume", sound);
+        enable("under-speech", !model.music(&view.selection).is_empty());
         let reference = view.volume_ref.filter(|&r| model.has_sound(r));
         enable(
             "match-volume",
@@ -2095,6 +2147,7 @@ fn menu_button() -> gtk::MenuButton {
     sound.append(Some("Use as volume reference"), Some("vc.volume-ref"));
     sound.append(Some("Match volume to reference"), Some("vc.match-volume"));
     sound.append_item(&item("Volume…", "vc.volume", "v"));
+    sound.append(Some("Lower music under speech…"), Some("vc.under-speech"));
     let menu = gio::Menu::new();
     let look = gio::Menu::new();
     look.append_item(&item("Full screen preview", "vc.full-screen", "F11"));
@@ -2103,6 +2156,9 @@ fn menu_button() -> gtk::MenuButton {
     titles.append_item(&item("Add title…", "vc.add-title", "t"));
     titles.append(Some("Change title…"), Some("vc.edit-title"));
     titles.append_item(&item("Delete title", "vc.delete-title", "Delete"));
+    let shape = gio::Menu::new();
+    shape.append_item(&item("Zoom and crop…", "vc.crop", "z"));
+    menu.append_section(Some("Picture"), &shape);
     menu.append_section(Some("Titles"), &titles);
     menu.append_section(Some("Fades and effects"), &effects_menu::menu_section());
     menu.append_section(Some("Groups"), &groups);

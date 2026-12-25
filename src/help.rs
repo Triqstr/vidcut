@@ -30,7 +30,7 @@ You can also open files from your file manager with VidCut, or drag them onto it
 <b>The tracks</b>
 • <b>Titles</b>: words shown over the video.
 • <b>Video</b>: videos and pictures.
-• <b>Audio</b>: the sound that came with a video.
+• <b>Audio</b>: the sound that came with a video, or speech you drag there.
 • <b>MP3</b>: music, narration or other sound files.
 
 A video with its sound still attached says “(linked)”: picture and sound are cut, moved and deleted together.
@@ -154,6 +154,9 @@ Drag a clip left or right. It snaps to the red line, the marks, the start of the
 • Shift+comma / Shift+period: nudge them one second.
 With nothing selected, the same keys move the red line instead.
 
+<b>Between the MP3 and Audio tracks</b>
+Drag an MP3 up to the Audio track, or back down. That way speech and music can play at the same time. The Audio track must be free there: if the video’s own sound is in the way, click the video, press U to separate its sound, then click the sound and press Delete.
+
 Clips can't be moved on top of other clips; move or delete what's in the way first. A linked video's sound always moves with it.",
     },
     Topic {
@@ -166,7 +169,7 @@ Use <b>Import…</b> and pick a JPG, PNG or WebP file. It goes on the Video trac
 Drag the picture's right edge (the cursor changes to ↔). Clips after it on the Video and Audio tracks move along, so picture and sound stay together.
 
 <b>Best size</b>
-Use the same size as your video, usually 1920×1080. A different shape gets black bars; a much smaller picture looks blurry.",
+Use the same size as your video, usually 1920×1080. A different shape gets black bars (<b>Menu ▸ Zoom and crop…</b> can remove them); a much smaller picture looks blurry.",
     },
     Topic {
         title: "Changing speed",
@@ -215,6 +218,29 @@ VidCut ignores pauses and silence when measuring, and won't raise a clip so far 
 
 <b>Set a volume by hand</b>
 Select clips and choose <b>Menu ▸ Volume…</b> (or press V). Drag the slider, tick <b>Mute</b> for no sound, or click <b>Normal</b> to reset.",
+    },
+    Topic {
+        title: "Lower music under speech",
+        actions: &["under-speech"],
+        body: "The music gets quieter while someone talks, and comes back up when they stop.
+
+1. Put your video on the timeline and your music on the MP3 track.
+2. Is the speech in an MP3 file of its own? Drag it up from the MP3 track to the Audio track.
+3. Choose <b>Menu ▸ Lower music under speech…</b>
+4. Drag the slider if you want the music lower or less low while someone talks, and click <b>Apply</b>.
+
+The music’s waveform shrinks where it gets quieter, and the clip says “(quieter under speech)”.
+
+<b>Good to know</b>
+• It works on everything on the MP3 track. To do just some of it, select those clips first.
+• It keeps following: cut, move or speed up your video and the music follows the talking by itself.
+• The music stays down during short pauses, so it doesn’t jump up between sentences.
+• Talking means sound that stands out from the background. Steady noise such as wind or an engine doesn’t count, but other loud sounds in the video, such as a song or laughter, can.
+• The speech must be on the Audio track and the music on the MP3 track.
+• A muted clip doesn’t lower the music.
+
+<b>Change it or turn it off</b>
+Choose <b>Menu ▸ Lower music under speech…</b> again. Move the slider, or click <b>Turn off</b>.",
     },
     Topic {
         title: "Titles",
@@ -274,6 +300,37 @@ A new transition takes 1 second. Select the clip and choose <b>Menu ▸ Transiti
 • When you cut a clip, its transitions stay at the outer ends; the cut itself stays clean.
 • Titles and cover boxes don't fade with the clip under them.
 • Effects are saved with the project, and Undo works on them. Your files are never changed.",
+    },
+    Topic {
+        title: "Zoom and crop",
+        actions: &["crop"],
+        body: "Make one part of the picture fill the whole screen, for example to bring something closer or to cut off an ugly edge.
+
+<b>Zoom in on a part</b>
+1. Click the video or picture on the Video track. (With nothing selected, the one under the red line is used.)
+2. Choose <b>Menu ▸ Zoom and crop…</b> (or press Z). A window opens with a picture from the clip.
+3. Drag a frame around the part you want: press the mouse button at one corner, and let go at the other. The dark part will not be seen.
+4. Not quite right? Drag inside the frame to move it, or drag one of its corners to change its size. Drag outside the frame to draw a new one.
+5. Click <b>Apply</b>.
+The clip now says “(zoomed)” on its track.
+
+The frame always has the shape of your finished video, so nothing gets stretched.
+
+<b>Show the whole picture again</b>
+Select the clip, choose <b>Menu ▸ Zoom and crop…</b> and click <b>Show whole picture</b>.
+
+<b>Zoom for only part of a video</b>
+Cut the video where the zoom should start and where it should stop (press S), click the piece in between and zoom that one. The picture jumps closer there and back again after.
+
+<b>Get rid of black bars</b>
+A photo or video with another shape than your finished video has black bars. Drag a frame inside it, and the bars are gone.
+
+<b>Good to know</b>
+• The window shows the picture at the red line, if the red line is on the clip (playback pauses there). If something moves around, first put the red line where you want to look.
+• The more you zoom, the softer the picture gets. The window warns you when that starts to show.
+• Titles and cover boxes don't zoom along: they stay where they are on the screen. If you use a cover box to hide something, check after zooming that it still covers it.
+• Several clips selected? They all get the same frame.
+• Your files are never changed, and Undo works.",
     },
     Topic {
         title: "Cover boxes",

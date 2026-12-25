@@ -7,6 +7,7 @@ use gtk::cairo;
 
 use crate::effects;
 use crate::model::{Clip, Lane, Model, Ns, SECOND, format_time};
+use crate::speech;
 use crate::titles::Title;
 use crate::volume::{Waveform, block_index as peak_index, db_label};
 
@@ -56,6 +57,8 @@ pub struct ViewState {
     pub resize: Option<(u64, Ns)>,
     /// Clips being dragged along the timeline: (clip ids, how far so far).
     pub moving: Option<(Vec<u64>, i64)>,
+    /// The track they are being dragged to, when it is another one.
+    pub moving_to: Option<Lane>,
 }
 
 impl Default for ViewState {
@@ -79,6 +82,7 @@ impl Default for ViewState {
             title_resize: None,
             resize: None,
             moving: None,
+            moving_to: None,
         }
     }
 }
@@ -124,6 +128,20 @@ pub fn lane_at(y: f64) -> Option<Lane> {
         return None;
     }
     Lane::ALL.get(((y - LANES_TOP) / LANE_H) as usize).copied()
+}
+
+/// The track sound goes to when dragged from `from` to height `to`: None
+/// while it stays on its own. Anywhere above the MP3 track means Audio, so
+/// it doesn't have to be dropped precisely.
+pub fn dragged_to(from: f64, to: f64) -> Option<Lane> {
+    let track = |y: f64| {
+        if y < lane_top(Lane::Music) {
+            Lane::Audio
+        } else {
+            Lane::Music
+        }
+    };
+    Some(track(to)).filter(|&l| l != track(from))
 }
 
 #[derive(Debug, PartialEq)]
@@ -368,6 +386,14 @@ pub fn draw(cr: &cairo::Context, width: f64, height: f64, model: &Model, v: &Vie
     // Clips.
     for &lane in &Lane::ALL {
         for clip in model.clips().iter().filter(|c| c.in_lane(lane)) {
+            if dragged_to_other(v, clip).is_none() {
+                draw_clip(cr, model, v, lane, clip, left, right);
+            }
+        }
+    }
+    // Clips on their way to another track are drawn there, over the rest.
+    for clip in model.clips() {
+        if let Some(lane) = dragged_to_other(v, clip) {
             draw_clip(cr, model, v, lane, clip, left, right);
         }
     }
@@ -472,6 +498,11 @@ fn draw_title(cr: &cairo::Context, v: &ViewState, t: &Title, top: f64, h: f64) {
     }
 }
 
+fn dragged_to_other(v: &ViewState, clip: &Clip) -> Option<Lane> {
+    let (ids, _) = v.moving.as_ref()?;
+    v.moving_to.filter(|_| ids.contains(&clip.id))
+}
+
 fn draw_clip(
     cr: &cairo::Context,
     model: &Model,
@@ -524,6 +555,7 @@ fn draw_clip(
     if lane != Lane::Video
         && let Some(peaks) = v.peaks.get(&clip.source)
     {
+        let gains = model.music_gains(clip);
         let mid = y + h / 2.0 + 4.0;
         let amp = h / 2.0 - 8.0;
         rgb(cr, 0xffffff, 0.45);
@@ -542,7 +574,8 @@ fn draw_clip(
                 .unwrap_or(0.0) as f64;
             // Louder or quieter as the clip's volume says.
             let into = v.t_of(px as f64).saturating_sub(start);
-            let p = (p * clip.volume * clip.fade_at(into)).min(1.0);
+            let dip = gains.as_ref().map_or(1.0, |g| speech::at(g, into));
+            let p = (p * clip.volume * clip.fade_at(into) * dip).min(1.0);
             cr.move_to(px as f64 + 0.5, mid - p * amp);
             cr.line_to(px as f64 + 0.5, mid + p * amp + 0.5);
         }
@@ -585,10 +618,16 @@ fn draw_clip(
     if (clip.volume - 1.0).abs() > 1e-6 && clip.in_lane(lane) && lane != Lane::Video {
         name.push_str(&format!("  ({})", db_label(clip.volume)));
     }
+    if clip.under_speech.is_some() {
+        name.push_str("  (quieter under speech)");
+    }
     if v.volume_ref == Some(clip.id) && lane != Lane::Video {
         name.push_str("  ★ volume reference");
     }
     if lane == Lane::Video {
+        if clip.crop.is_some() {
+            name.push_str("  (zoomed)");
+        }
         if let Some(look) = clip.look.as_deref().and_then(effects::find_look) {
             name.push_str(&format!("  ({})", look.name));
         }

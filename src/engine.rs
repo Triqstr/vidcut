@@ -6,8 +6,10 @@ use std::path::Path;
 
 use ges::prelude::*;
 
+use crate::crop::Shapes;
 use crate::effects::{Frame, Painter, Transition};
-use crate::model::{Clip, CoverBox, IMAGE_SOURCE_LEN, Lane, Model, Ns, Source, VideoFormat};
+use crate::model::{Clip, CoverBox, IMAGE_SOURCE_LEN, Lane, Model, Ns, Rect, Source, VideoFormat};
+use crate::speech::{self, Gains};
 use crate::titles::{self, Title};
 use crate::volume::{BLOCKS_PER_SECOND, Waveform};
 
@@ -19,6 +21,8 @@ pub struct Engine {
     format: Option<VideoFormat>,
     /// The GES clip made for each model clip, and what it was made from.
     placed: HashMap<u64, (Placed, ges::Clip)>,
+    /// The volume curves of clips that have one.
+    curves: HashMap<u64, SoundCurve>,
     /// Cover boxes: one layer each, above the video, and what they show.
     box_layers: Vec<ges::Layer>,
     box_clips: Vec<(ges::Layer, ges::Clip)>,
@@ -26,6 +30,31 @@ pub struct Engine {
     /// Titles: one layer each, above the boxes, and what each one shows.
     title_layers: Vec<ges::Layer>,
     title_clips: HashMap<u64, TitleClip>,
+}
+
+/// A clip's volume over time, in a form that can change while it is in place:
+/// music that follows the talking changes whenever another clip moves.
+struct SoundCurve {
+    control: gst_controller::InterpolationControlSource,
+    /// Where the clip starts in its file, as placed.
+    inpoint: Ns,
+    points: Gains,
+}
+
+impl SoundCurve {
+    /// The times are places in the sound file, so they follow the clip's speed.
+    fn set(&mut self, clip: &Clip, points: Gains) {
+        use gst_controller::prelude::*;
+        if self.points == points {
+            return;
+        }
+        self.control.unset_all();
+        for &(t, volume) in &points {
+            let at = self.inpoint + clip.source_offset(t);
+            self.control.set(gst::ClockTime::from_nseconds(at), volume);
+        }
+        self.points = points;
+    }
 }
 
 struct TitleClip {
@@ -51,10 +80,13 @@ struct Placed {
     enter: Option<Transition>,
     leave: Option<Transition>,
     look: Option<String>,
+    crop: Option<Rect>,
+    /// Goes down under speech somewhere. (Where, is in its `SoundCurve`.)
+    dips: bool,
 }
 
 impl Placed {
-    fn of(c: &crate::model::Clip) -> Self {
+    fn of(model: &Model, c: &Clip) -> Self {
         Placed {
             source: c.source,
             lane: c.lane,
@@ -66,6 +98,8 @@ impl Placed {
             enter: c.enter.clone(),
             leave: c.leave.clone(),
             look: c.look.clone(),
+            crop: c.crop,
+            dips: model.music_gains(c).is_some(),
         }
     }
 }
@@ -84,6 +118,7 @@ impl Engine {
             assets: HashMap::new(),
             format: None,
             placed: HashMap::new(),
+            curves: HashMap::new(),
             box_layers: Vec::new(),
             box_clips: Vec::new(),
             boxes_shown: None,
@@ -172,7 +207,7 @@ impl Engine {
         let wanted: HashMap<u64, Placed> = model
             .clips()
             .iter()
-            .map(|c| (c.id, Placed::of(c)))
+            .map(|c| (c.id, Placed::of(model, c)))
             .collect();
         let stale: Vec<u64> = self
             .placed
@@ -213,12 +248,18 @@ impl Engine {
             }
         }
         // Add the new and changed ones.
+        self.curves.retain(|id, _| self.placed.contains_key(id));
         for clip in model.clips() {
             if self.placed.contains_key(&clip.id) {
+                if let Some(curve) = self.curves.get_mut(&clip.id) {
+                    let gains = model.music_gains(clip);
+                    curve.set(clip, speech::volume_curve(clip, gains.as_ref()));
+                }
                 continue;
             }
             let ges_clip = self.place(model, clip)?;
-            self.placed.insert(clip.id, (Placed::of(clip), ges_clip));
+            self.placed
+                .insert(clip.id, (Placed::of(model, clip), ges_clip));
         }
         Ok(())
     }
@@ -432,6 +473,15 @@ impl Engine {
             // Fades and looks are painted on the clip's own frames, before
             // any speed change (see `paint_effects`).
             let mut picture = Vec::new();
+            // Zoom and crop comes first, so transitions and looks are painted
+            // on the part that shows.
+            let crop = clip
+                .crop
+                .filter(|_| tracks.contains(ges::TrackType::VIDEO))
+                .zip(self.format);
+            if crop.is_some() {
+                picture.push(CROP.to_string());
+            }
             if painter.is_some() {
                 picture.push(PAINT.to_string());
             }
@@ -449,6 +499,9 @@ impl Engine {
                 ges_clip
                     .add(&effect)
                     .map_err(|e| format!("Cannot add an effect to {}: {e}", source.file_name()))?;
+                if let Some((frame, format)) = crop {
+                    crop_picture(&effect, &ges_clip, frame, format)?;
+                }
                 if let Some(painter) = painter {
                     paint_effects(&effect, painter, if sped { clip.speed } else { 1.0 })?;
                 }
@@ -480,12 +533,19 @@ impl Engine {
                 }
             }
             // Last: GES rewrites the curve when the clip's length changes.
-            if (clip.enter.is_some() || clip.leave.is_some())
+            let gains = model.music_gains(clip);
+            if (clip.enter.is_some() || clip.leave.is_some() || gains.is_some())
                 && tracks.contains(ges::TrackType::AUDIO)
             {
                 for child in ges_clip.children(false) {
                     if child.is::<ges::AudioSource>() {
-                        fade_sound(&child, clip, inpoint)?;
+                        let mut curve = SoundCurve {
+                            control: sound_control(&child)?,
+                            inpoint,
+                            points: Vec::new(),
+                        };
+                        curve.set(clip, speech::volume_curve(clip, gains.as_ref()));
+                        self.curves.insert(clip.id, curve);
                     }
                 }
             }
@@ -526,8 +586,8 @@ impl Engine {
         let Some(f) = format else { return true };
         // H.264 needs even sizes.
         let caps = gst::Caps::builder("video/x-raw")
-            .field("width", (f.width.max(2) & !1) as i32)
-            .field("height", (f.height.max(2) & !1) as i32)
+            .field("width", even_size(f).0)
+            .field("height", even_size(f).1)
             .field("framerate", gst::Fraction::new(f.fps_n, f.fps_d))
             .build();
         for track in self.timeline.tracks() {
@@ -569,6 +629,13 @@ impl Export {
     pub fn start(model: &Model, out: &Path) -> Result<Export, String> {
         if model.is_empty() {
             return Err("There is nothing to export.".into());
+        }
+        if !model.speech_ready() {
+            return Err(
+                "VidCut is still reading the sound to find where someone talks, so it can \
+                 lower the music there. Try again in a moment."
+                    .into(),
+            );
         }
         let video_enc = first_available(H264_ENCODERS).ok_or(
             "No H.264 video encoder is installed. Install the package gstreamer1.0-plugins-ugly.",
@@ -784,6 +851,149 @@ pub fn waveform(uri: &str) -> Result<Waveform, String> {
     Ok(wave)
 }
 
+/// The element that cuts off what `crop_picture` doesn't want.
+const CROP: &str = "videocrop name=crop";
+
+/// Makes the part `frame` of a clip's picture fill the screen. The size of
+/// the picture is only known for sure (a phone's video may be stored on its
+/// side) when it arrives, so what to cut off is worked out then.
+fn crop_picture(
+    effect: &ges::Effect,
+    clip: &ges::Clip,
+    frame: Rect,
+    format: VideoFormat,
+) -> Result<(), String> {
+    let (w, h) = even_size(format);
+    let crop = effect
+        .element()
+        .and_then(|e| e.downcast::<gst::Bin>().ok())
+        .and_then(|b| b.by_name("crop"))
+        .ok_or("Cannot crop the picture")?;
+    let pad = crop.static_pad("sink").ok_or("Cannot crop the picture")?;
+    let crop = crop.downgrade();
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let Some(gst::EventView::Caps(caps)) = info.event().map(|e| e.view())
+            && let Ok(v) = gst_video::VideoInfo::from_caps(caps.caps())
+            && let Some(crop) = crop.upgrade()
+        {
+            let shapes = Shapes {
+                picture: display_shape(&v),
+                screen: w as f64 / h as f64,
+            };
+            let cut = shapes.cut_off(frame, (v.width(), v.height()));
+            for (side, pixels) in ["left", "top", "right", "bottom"].into_iter().zip(cut) {
+                crop.set_property(side, pixels);
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    for (name, value) in [("posx", 0), ("posy", 0), ("width", w), ("height", h)] {
+        clip.set_child_property(name, value.to_value())
+            .map_err(|e| format!("Cannot zoom the picture: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Width / height as the picture is seen (its pixels may not be square).
+fn display_shape(v: &gst_video::VideoInfo) -> f64 {
+    let par = v.par();
+    v.width().max(1) as f64 * par.numer().max(1) as f64
+        / (v.height().max(1) as f64 * par.denom().max(1) as f64)
+}
+
+/// The size of the finished video. H.264 needs even numbers.
+pub fn even_size(f: VideoFormat) -> (i32, i32) {
+    ((f.width.max(2) & !1) as i32, (f.height.max(2) & !1) as i32)
+}
+
+/// One picture of a file.
+pub struct Still {
+    pub width: i32,
+    pub height: i32,
+    /// Bytes from one row to the next.
+    pub stride: i32,
+    /// Blue, green, red and an unused byte for each pixel.
+    pub data: Vec<u8>,
+}
+
+/// Reads the picture `t` into a file (0 for a photo), no bigger than 1600
+/// pixels each way.
+/// Takes a moment: run it off the main thread.
+pub fn still(uri: &str, t: Ns) -> Result<Still, String> {
+    let pipeline = gst::parse::launch(
+        "uridecodebin name=file caps=video/x-raw \
+         ! videoconvert ! videoflip video-direction=auto ! videoconvert ! videoscale \
+         ! video/x-raw,format=BGRx,width=[1,1600],height=[1,1600],pixel-aspect-ratio=1/1 \
+         ! appsink name=sink sync=false max-buffers=1",
+    )
+    .map_err(|e| e.to_string())?
+    .downcast::<gst::Pipeline>()
+    .map_err(|_| "Cannot read the picture.")?;
+    // Always stopped again, also after an error.
+    struct Stop(gst::Pipeline);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = self.0.set_state(gst::State::Null);
+        }
+    }
+    let pipeline = Stop(pipeline);
+    let file = pipeline
+        .0
+        .by_name("file")
+        .ok_or("Cannot read the picture.")?;
+    file.set_property("uri", uri);
+    let sink = pipeline
+        .0
+        .by_name("sink")
+        .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+        .ok_or("Cannot read the picture.")?;
+    let wait = gst::ClockTime::from_seconds(15);
+    let ready = || {
+        let (result, state, _) = pipeline.0.state(wait);
+        result.is_ok() && state == gst::State::Paused
+    };
+    let _ = pipeline.0.set_state(gst::State::Paused);
+    if !ready() {
+        return Err("Cannot read the picture.".into());
+    }
+    let pull = || sink.try_pull_preroll(gst::ClockTime::from_seconds(5));
+    let go_to = |t: Ns| {
+        let seek = gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE;
+        if pipeline
+            .0
+            .seek_simple(seek, gst::ClockTime::from_nseconds(t))
+            .is_ok()
+        {
+            ready();
+        }
+    };
+    let sample = if t == 0 {
+        pull()
+    } else {
+        go_to(t);
+        pull().or_else(|| {
+            // The very end of a file can have no picture: take the first one.
+            go_to(0);
+            pull()
+        })
+    };
+    let sample = sample.ok_or("Cannot read the picture.")?;
+    let info = sample
+        .caps()
+        .and_then(|c| gst_video::VideoInfo::from_caps(c).ok())
+        .ok_or("Cannot read the picture.")?;
+    let data = sample
+        .buffer()
+        .and_then(|b| b.map_readable().ok())
+        .ok_or("Cannot read the picture.")?;
+    Ok(Still {
+        width: info.width() as i32,
+        height: info.height() as i32,
+        stride: info.stride()[0],
+        data: data.to_vec(),
+    })
+}
+
 /// The element whose frames `paint_effects` paints on.
 const PAINT: &str = "videoconvert ! video/x-raw,format={I420,A420} ! identity name=effect-painter";
 
@@ -845,28 +1055,21 @@ fn paint_effects(effect: &ges::Effect, mut painter: Painter, speed: f64) -> Resu
     Ok(())
 }
 
-/// Makes a clip's sound rise and fall with its transitions. The times are
-/// places in the sound file, so they follow the clip's speed.
-fn fade_sound(sound: &ges::TimelineElement, clip: &Clip, inpoint: Ns) -> Result<(), String> {
+/// Takes control of a clip's volume, for its `SoundCurve`.
+fn sound_control(
+    sound: &ges::TimelineElement,
+) -> Result<gst_controller::InterpolationControlSource, String> {
     use gst_controller::prelude::*;
     let source = sound
         .downcast_ref::<ges::TrackElement>()
-        .ok_or("Cannot fade the sound")?;
+        .ok_or("Cannot change the volume over time")?;
     source.set_auto_clamp_control_sources(false);
-    let curve = gst_controller::InterpolationControlSource::new();
-    curve.set_mode(gst_controller::InterpolationMode::Linear);
-    let (enter, leave) = clip.transition_lens();
-    for t in [0, enter, clip.duration - leave, clip.duration] {
-        let at = inpoint + clip.source_offset(t);
-        curve.set(
-            gst::ClockTime::from_nseconds(at),
-            clip.volume * clip.fade_at(t),
-        );
-    }
-    if source.set_control_source(&curve, "volume", "direct-absolute") {
-        Ok(())
+    let control = gst_controller::InterpolationControlSource::new();
+    control.set_mode(gst_controller::InterpolationMode::Linear);
+    if source.set_control_source(&control, "volume", "direct-absolute") {
+        Ok(control)
     } else {
-        Err("Cannot fade the sound".into())
+        Err("Cannot change the volume over time".into())
     }
 }
 
@@ -1704,6 +1907,133 @@ mod tests {
         }
     }
 
+    /// Exports `m` and runs `look` on every frame (see `look_at_frames`).
+    fn export_and_look<T>(
+        m: &Model,
+        tag: &str,
+        look: impl Fn(&[u8], usize, usize, usize) -> T,
+    ) -> Vec<T> {
+        let out = std::env::temp_dir().join(format!("vidcut-{tag}-{}.mp4", std::process::id()));
+        let export = Export::start(m, &out).unwrap();
+        let msg = export
+            .pipeline()
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(60),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("export finished in time");
+        assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
+        drop(export);
+        let seen = look_at_frames(&out, look);
+        std::fs::remove_file(&out).ok();
+        seen
+    }
+
+    /// The bottom right quarter of the counter shows its bars 5 to 9, each
+    /// twice as wide, at the right moments and at any speed.
+    #[test]
+    fn a_cropped_part_fills_the_screen() {
+        let _ges = init();
+        let mut e = Engine::new();
+        for speed in [1.0, 2.0] {
+            let mut m = Model::new();
+            let v = m.add_source(e.probe(&media("counter.mp4")).unwrap()); // 4 s, 30 fps
+            let id = m.append(v).unwrap();
+            m.delete_range(0, SECOND).unwrap(); // starts in the middle of the file
+            let quarter = Rect {
+                x: 0.5,
+                y: 0.5,
+                w: 0.5,
+                h: 0.5,
+            };
+            m.set_crop(&[id], Some(quarter)).unwrap();
+            if speed != 1.0 {
+                m.set_speed(&[id], speed).unwrap();
+            }
+            e.sync(&m).unwrap();
+            let bars = export_and_look(&m, "crop", |buf, stride, w, h| {
+                let bar = |y: usize, i: usize| buf[y * stride + i * w / 10 + w / 20] > 128;
+                let row = |y| (0..10).map(|i| bar(y, i)).collect::<Vec<_>>();
+                // The same from top to bottom: no black edges.
+                assert_eq!(row(2), row(h - 3));
+                row(h / 2)
+            });
+            for (i, seen) in bars.iter().enumerate() {
+                let n = 30 + (i as f64 * speed) as usize;
+                // (Not right at a change: a frame of rounding is allowed.)
+                if n % 32 < 3 || n % 32 > 29 {
+                    continue;
+                }
+                let want: Vec<bool> = (0..10).map(|b| n >> (5 + b / 2) & 1 == 1).collect();
+                assert_eq!(*seen, want, "{speed}x, frame {i}");
+            }
+        }
+    }
+
+    /// A tall photo and a phone's video (stored on its side) in a wide video
+    /// lose their black bars, and transitions use the whole screen.
+    #[test]
+    fn crop_removes_black_bars() {
+        use crate::model::Side;
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let wide = m.add_source(e.probe(&media("counter.mp4")).unwrap()); // 160 x 96, 4 s
+        m.append(wide).unwrap();
+        let photo = m.add_source(e.probe(&media("tall.png")).unwrap());
+        let photo = m.append(photo).unwrap(); // 4-9 s
+        let phone = m.add_source(e.probe(&media("turned.mp4")).unwrap());
+        let phone = m.append(phone).unwrap(); // 9-10 s
+        // Is there any light at the left edge, in the middle, at the right?
+        let look = |buf: &[u8], stride: usize, w: usize, h: usize| {
+            [4, w / 2, w - 5].map(|x| (0..h).any(|y| buf[y * stride + x] > 40))
+        };
+        let (in_photo, in_phone) = (6 * 30, 9 * 30 + 15);
+        let plain = export_and_look(&m, "bars", look);
+        assert_eq!(plain[in_photo], [false, true, false]);
+        assert_eq!(plain[in_phone], [false, true, false]);
+        let whole = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        };
+        m.set_crop(&[photo, phone], Some(whole)).unwrap();
+        m.set_transition(&[photo], Side::End, Some("wipe")).unwrap();
+        m.set_transition_lens(&[photo], SECOND, SECOND).unwrap();
+        let filled = export_and_look(&m, "no-bars", look);
+        assert_eq!(filled[in_photo], [true; 3]);
+        assert_eq!(filled[in_phone], [true; 3]);
+        assert_eq!(filled[8 * 30 + 8], [false, true, true], "wiping");
+    }
+
+    #[test]
+    fn stills_of_videos_and_photos() {
+        let _ges = init();
+        let read = |name: &str, t: Ns| {
+            let uri = gst::glib::filename_to_uri(media(name), None).unwrap();
+            still(&uri, t).unwrap_or_else(|e| panic!("{name}: {e}"))
+        };
+        let size = |s: &Still| (s.width, s.height);
+        assert_eq!(size(&read("tall.png", 0)), (200, 300));
+        assert_eq!(size(&read("wide.jpg", 0)), (320, 180));
+        assert_eq!(size(&read("deep.png", 0)), (60, 40), "16-bit colours");
+        assert_eq!(size(&read("turned.mp4", 0)), (96, 160), "upright");
+        // Frame 100 of the counter: bars 2, 5 and 6.
+        let s = read("counter.mp4", 100 * SECOND / 30 + SECOND / 60);
+        let row = &s.data[(s.height / 2 * s.stride) as usize..];
+        let n: u32 = (0..10)
+            .filter(|bit| row[(bit * s.width / 10 + s.width / 20) as usize * 4] > 128)
+            .map(|bit| 1 << bit)
+            .sum();
+        assert!((99..=101).contains(&n), "{n}");
+        // Past the end: some picture is better than none.
+        assert_eq!(size(&read("counter.mp4", 60 * SECOND)), (160, 96));
+        assert!(still("file:///no/such/file.mp4", 0).is_err());
+    }
+
     #[test]
     fn looks_and_transitions_work_on_pictures_and_music() {
         use crate::model::Side;
@@ -1759,5 +2089,109 @@ mod tests {
             let done = Engine::new().sync(&m);
             assert!(done.is_ok(), "piece {i} at {speed}x: {done:?}");
         }
+    }
+
+    /// A WAV file with "talking" (a tone in syllables) in part of it.
+    fn talking_file(secs: usize, talk: std::ops::Range<f64>) -> PathBuf {
+        const RATE: usize = 16000;
+        let mut data = Vec::new();
+        for i in 0..secs * RATE {
+            let t = i as f64 / RATE as f64;
+            let syllable = (t * 4.0 * std::f64::consts::PI).sin().abs();
+            let v = if talk.contains(&t) {
+                0.3 * syllable
+            } else {
+                0.0
+            };
+            let v = v * (t * 2000.0 * std::f64::consts::PI).sin();
+            data.extend(((v * 32767.0) as i16).to_le_bytes());
+        }
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + data.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1u8, 0, 1, 0]); // PCM, one channel
+        wav.extend((RATE as u32).to_le_bytes());
+        wav.extend((RATE as u32 * 2).to_le_bytes());
+        wav.extend([2u8, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend((data.len() as u32).to_le_bytes());
+        wav.extend(data);
+        let path = std::env::temp_dir().join(format!("vidcut-talk-{}.wav", std::process::id()));
+        std::fs::write(&path, wav).unwrap();
+        path
+    }
+
+    /// Music (from the middle of its file, at any speed) goes down exactly
+    /// while someone talks, and follows when the talking moves.
+    #[test]
+    fn music_goes_down_under_speech() {
+        use crate::model::Side;
+        let _ges = init();
+        let mut e = Engine::new();
+        let talk = talking_file(6, 4.0..6.0);
+        for speed in [0.2, 0.4] {
+            let mut m = Model::new();
+            let song = m.add_source(e.probe(&media("sample.mp3")).unwrap()); // 3 s tone
+            let voice = m.add_source(e.probe(&talk).unwrap());
+            let wave = waveform(&m.sources[voice].uri).unwrap();
+            // The music is the tone from 0.3 s on, slowed down to last. The
+            // talking is so quiet that only the music is measured.
+            let length = (11 * SECOND).min((2.6e9 / speed) as Ns);
+            let mut file = m.to_file();
+            file.clips = serde_json::from_value(serde_json::json!([
+                {"id": 1, "source": song, "lane": "Music", "linked": false, "start": 0,
+                 "inpoint": 300_000_000, "duration": length, "speed": speed},
+                {"id": 2, "source": voice, "lane": "Audio", "linked": false, "start": 0,
+                 "inpoint": 0, "duration": 6 * SECOND, "volume": 0.0001},
+            ]))
+            .unwrap();
+            let mut m = Model::from_file(&file, m.sources.clone()).unwrap();
+            m.set_speech(voice, speech::find(&wave));
+            let plain = export_and_measure(&m, "music-plain").1;
+            m.set_under_speech(&[1], Some(0.25)).unwrap();
+            let check = |w: &Waveform, wanted: &[(f64, f64)]| {
+                for &(t, want) in wanted {
+                    let b = (t * BLOCKS_PER_SECOND as f64) as usize;
+                    let loud = |w: &Waveform| w.rms[b - 2..=b + 2].iter().sum::<f32>() as f64;
+                    let got = loud(w) / loud(&plain);
+                    assert!(
+                        (got - want).abs() < 0.08,
+                        "{speed}x at {t}: {got}, not {want}"
+                    );
+                }
+            };
+            // Talking at 4-6 s.
+            let low = export_and_measure(&m, "music-low").1;
+            check(&low, &[(1.0, 1.0), (3.4, 1.0), (4.2, 0.25), (6.2, 0.25)]);
+            if speed == 0.2 {
+                check(&low, &[(7.8, 1.0), (10.0, 1.0)]);
+            }
+            // When the talking moves, the preview's music is changed in
+            // place, not built again.
+            e.sync(&m).unwrap();
+            let before = e.placed[&1].1.clone();
+            m.move_clips(&[2], SECOND as i64).unwrap();
+            e.sync(&m).unwrap();
+            assert!(e.placed[&1].1 == before);
+            let music = m.clip(1).unwrap();
+            let gains = m.music_gains(music);
+            assert_eq!(
+                e.curves[&1].points,
+                speech::volume_curve(music, gains.as_ref())
+            );
+            // Together with a fade out: talking at 5-7 s, fading at 5-11 s.
+            if speed == 0.2 {
+                m.set_transition(&[1], Side::End, Some("fade")).unwrap();
+                m.set_transition_lens(&[1], SECOND, 6 * SECOND).unwrap();
+                let both = export_and_measure(&m, "music-fade").1;
+                check(
+                    &both,
+                    &[(4.4, 1.0), (5.2, 0.24), (6.8, 0.175), (9.0, 0.333)],
+                );
+            }
+        }
+        std::fs::remove_file(&talk).ok();
     }
 }
