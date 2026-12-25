@@ -67,6 +67,23 @@ Press Space, or click ▶. Playback keeps going after you cut, so you can listen
 • Ctrl+mouse wheel zooms; the mouse wheel alone scrolls sideways.",
     },
     Topic {
+        title: "Full screen preview",
+        actions: &["full-screen"],
+        body: "See your edit as big as the screen, for example to check cuts, titles and fades before you export.
+
+1. Put the red line where you want to start.
+2. Choose <b>Menu ▸ Full screen preview</b> (or press F11). If the video was playing, it plays on.
+3. Press Space to play or pause.
+4. Press Esc (or F11 again) to go back to editing. The red line is where you stopped watching.
+
+<b>Moving around in full screen</b>
+• Left / Right arrow: back or forward 1 second. Shift+Left / Shift+Right: a tiny step.
+• Home: the start. End: the end.
+• Move the mouse to see the time and the keys. They go away after 3 seconds.
+
+The editing keys are switched off in full screen, so you can't change anything by accident. Outlines around cover boxes and titles aren't shown either: you see the picture as it will be exported.",
+    },
+    Topic {
         title: "Cutting and deleting",
         actions: &["split", "delete", "ripple", "clear"],
         body: "<b>Cut a clip in two</b>

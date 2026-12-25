@@ -20,6 +20,8 @@ mod boxes;
 mod effects_menu;
 #[path = "window_files.rs"]
 mod files;
+#[path = "window_fullscreen.rs"]
+mod full_screen;
 #[path = "window_titles.rs"]
 mod title_window;
 #[path = "window_update.rs"]
@@ -30,7 +32,18 @@ pub(crate) use title_window::TitleDrag;
 const CSS: &str = "
 .preview { background-color: black; }
 .status { padding: 2px 8px; }
+/* Without a compositor, GTK keeps a frame around a full screen window. */
+window.fullscreen { background-color: black; border: none; padding: 0; box-shadow: none; }
+.full-note {
+  background-color: rgba(0, 0, 0, 0.7);
+  color: white;
+  border-radius: 8px;
+  padding: 8px 16px;
+}
 ";
+
+/// Space under the status line.
+const BOTTOM_MARGIN: i32 = 4;
 
 const HINT: &str = "Click a clip to select it (Ctrl+click for more). \
 S cuts at the red line, U ungroups sound from video, Delete removes. \
@@ -57,6 +70,16 @@ struct Inner {
     picture: gtk::Picture,
     /// Cover boxes and titles drawn over the video preview.
     box_area: gtk::DrawingArea,
+    /// The picture with everything drawn over it.
+    preview: gtk::Overlay,
+    /// Everything but the preview: hidden in full screen.
+    editing_tools: Vec<gtk::Widget>,
+    /// Full screen: the time and the keys, shown for a moment.
+    note: gtk::Label,
+    /// Counts showings of the note, so an old timeout doesn't hide a newer one.
+    note_count: Cell<u64>,
+    /// Where the mouse was last seen over the preview.
+    pointer: Cell<(f64, f64)>,
     scroller: gtk::ScrolledWindow,
     status: gtk::Label,
     playing: Cell<bool>,
@@ -99,6 +122,7 @@ pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("export", &["<Control>e"], |w| w.export()),
     ("check-updates", &[], |w| w.check_updates()),
     ("play", &["space"], |w| w.toggle_play()),
+    ("full-screen", &["F11"], |w| w.toggle_full_screen()),
     ("split", &["s"], |w| w.split()),
     ("ungroup", &["u"], |w| w.ungroup()),
     ("group-clips", &["<Control>g"], |w| w.group_clips()),
@@ -343,7 +367,7 @@ impl VidCutWindow {
             .build();
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        content.set_margin_bottom(4);
+        content.set_margin_bottom(BOTTOM_MARGIN);
         // Cover boxes are outlined on a layer over the picture.
         let box_area = gtk::DrawingArea::builder()
             .hexpand(true)
@@ -352,6 +376,8 @@ impl VidCutWindow {
         let preview = gtk::Overlay::new();
         preview.set_child(Some(&picture));
         preview.add_overlay(&box_area);
+        let note = full_screen::note_label();
+        preview.add_overlay(&note);
         content.append(&preview);
         // On a narrow screen the toolbar scrolls sideways instead of
         // making the window wider than the screen.
@@ -374,6 +400,12 @@ impl VidCutWindow {
             .child(&content)
             .build();
 
+        let editing_tools = vec![
+            header.upcast(),
+            bar_scroll.upcast(),
+            scroller.clone().upcast(),
+            status.clone().upcast(),
+        ];
         let this = VidCutWindow {
             inner: Rc::new(Inner {
                 window,
@@ -388,6 +420,11 @@ impl VidCutWindow {
                 area,
                 picture,
                 box_area,
+                preview,
+                editing_tools,
+                note,
+                note_count: Cell::new(0),
+                pointer: Cell::new((0.0, 0.0)),
                 scroller,
                 status,
                 playing: Cell::new(false),
@@ -408,6 +445,7 @@ impl VidCutWindow {
         this.connect_actions();
         this.connect_timeline();
         this.connect_boxes();
+        this.connect_full_screen();
         this.connect_misc();
         // Choosing from a submenu left the keyboard inside the closed menu, so
         // the shortcuts stopped working: hand it back to the timeline.
@@ -453,7 +491,9 @@ impl VidCutWindow {
             };
             let w = self.weak();
             action.connect_activate(move |_, _| {
-                if let Some(this) = Self::from_weak(&w) {
+                if let Some(this) = Self::from_weak(&w)
+                    && !this.full_screen_blocks(name)
+                {
                     handler(&this);
                 }
             });
@@ -1586,6 +1626,7 @@ impl VidCutWindow {
         };
         for name in [
             "play",
+            "full-screen",
             "split",
             "mark-in",
             "mark-out",
@@ -1902,6 +1943,7 @@ impl VidCutWindow {
         inner
             .time_label
             .set_label(&format!("{} / {}", format_time(pos), format_time(dur)));
+        self.update_note();
     }
 
     fn on_bus_message(&self, msg: &gst::Message) {
@@ -1918,6 +1960,7 @@ impl VidCutWindow {
                 let _ = self.inner.pipeline.set_state(gst::State::Paused);
                 self.set_playing(false);
                 self.seek_end();
+                self.full_screen_ended();
             }
             MessageView::Error(err) => {
                 let _ = self.inner.pipeline.set_state(gst::State::Paused);
@@ -2053,6 +2096,9 @@ fn menu_button() -> gtk::MenuButton {
     sound.append(Some("Match volume to reference"), Some("vc.match-volume"));
     sound.append_item(&item("Volume…", "vc.volume", "v"));
     let menu = gio::Menu::new();
+    let look = gio::Menu::new();
+    look.append_item(&item("Full screen preview", "vc.full-screen", "F11"));
+    menu.append_section(Some("Preview"), &look);
     let titles = gio::Menu::new();
     titles.append_item(&item("Add title…", "vc.add-title", "t"));
     titles.append(Some("Change title…"), Some("vc.edit-title"));

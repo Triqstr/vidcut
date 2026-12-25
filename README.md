@@ -30,6 +30,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Remove empty space where all tracks are empty | Close gaps | G |
 | Undo / redo | arrows at top right | Ctrl+Z / Ctrl+Shift+Z |
 | Play / pause | ▶ | Space |
+| Watch the edit full screen (Space, arrows, Home and End work there; Esc goes back) | Menu ▸ Full screen preview | F11 |
 | Move the red line 1 s / 1 frame | | Left, Right / Shift+Left, Shift+Right |
 | Start / end | | Home / End |
 | Zoom out / fit / in (Ctrl+wheel also zooms) | − ▢ + | - / 0 / + |
@@ -80,7 +81,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.13.0_amd64.deb
+    sudo apt install ./vidcut_0.14.0_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 
@@ -125,7 +126,7 @@ VidCut is in **alpha**. That means:
 - The features listed above work, but only a few people (mostly the author)
   have used it, so there are probably bugs no one has found yet.
 - New features are added often, and things may still change.
-- Version numbers start with **0** (for example 0.13.0) until VidCut reaches
+- Version numbers start with **0** (for example 0.14.0) until VidCut reaches
   1.0. Before 1.0, an update may change how things work.
 
 Goals before 1.0:
