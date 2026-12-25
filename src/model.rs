@@ -28,6 +28,8 @@ pub const MIN_LEN: Ns = 40_000_000;
 pub const IMAGE_DEFAULT: Ns = 5 * SECOND;
 /// A still image can be shown for any length; this stands in for "no end".
 pub const IMAGE_SOURCE_LEN: Ns = 24 * 3600 * SECOND;
+/// How long a freeze frame holds when it is first made.
+pub const FREEZE_DEFAULT: Ns = 3 * SECOND;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Lane {
@@ -120,6 +122,11 @@ pub struct Clip {
     /// screen (see `crop.rs`). None: the whole picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<Rect>,
+    /// "Freeze frame": the clip holds one picture of its video, the one at
+    /// this time in the file. It then works like a still image: `inpoint`
+    /// only counts how far into the hold it starts, and `speed` stays 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<Ns>,
 }
 
 /// The start or the end of a clip.
@@ -406,6 +413,52 @@ impl CoverBox {
         self.keys.clear();
     }
 
+    /// Makes room for `len` of still picture at `at`: what the box did after
+    /// that, it does that much later, and in between it stays put.
+    fn insert_time(&mut self, at: Ns, len: Ns) {
+        let moves = self.keys.iter().any(|k| k.t < at) && self.keys.iter().any(|k| k.t > at);
+        let hold = moves.then(|| (self.rect_at(at), self.visible_at(at)));
+        for k in self.keys.iter_mut().filter(|k| k.t > at) {
+            k.t += len;
+        }
+        if self.start > at {
+            self.start += len;
+        }
+        self.end = self.end.map(|e| if e > at { e + len } else { e });
+        if let Some((r, visible)) = hold {
+            for t in [at, at + len] {
+                self.set_key(BoxKey {
+                    t,
+                    x: r.x,
+                    y: r.y,
+                    w: r.w,
+                    h: r.h,
+                    visible,
+                });
+            }
+        }
+    }
+
+    /// The opposite: `a..b` is gone. False when nothing is left of the box.
+    fn remove_time(&mut self, a: Ns, b: Ns) -> bool {
+        let cut = |t: Ns| if t <= a { t } else { t.max(b) - (b - a) };
+        for k in &mut self.keys {
+            k.t = cut(k.t);
+        }
+        // Of points that are now at the same moment, the last one counts.
+        let mut kept: Vec<BoxKey> = Vec::new();
+        for k in self.keys.drain(..) {
+            if kept.last().is_some_and(|l| l.t == k.t) {
+                kept.pop();
+            }
+            kept.push(k);
+        }
+        self.keys = kept;
+        self.start = cut(self.start);
+        self.end = self.end.map(cut);
+        self.end.is_none_or(|e| e > self.start)
+    }
+
     /// Where the box ends on a timeline `duration` long.
     pub fn end_in(&self, duration: Ns) -> Ns {
         self.end.unwrap_or(duration).min(duration)
@@ -459,6 +512,16 @@ impl State {
             if old.titles.iter().all(|o| o.id != t.id || o.start != start) {
                 continue;
             }
+            // A title that starts where a freeze frame was just put in stays
+            // over the frozen picture.
+            let new_freeze = |c: &Clip| {
+                c.freeze.is_some()
+                    && old.clips.iter().all(|o| o.id != c.id)
+                    && (c.start..c.start + MIN_LEN).contains(&start)
+            };
+            if self.clips.iter().any(new_freeze) {
+                continue;
+            }
             let on_video = |c: &&Clip| c.lane == Lane::Video;
             let Some(was) = old
                 .clips
@@ -477,6 +540,7 @@ impl State {
                 .filter(on_video)
                 .filter(|c| {
                     c.source == was.source
+                        && c.freeze == was.freeze
                         && c.inpoint <= moment
                         && moment < c.inpoint + c.source_len()
                         && (c.id == was.id || old.clips.iter().all(|o| o.id != c.id))
@@ -552,6 +616,12 @@ impl Model {
 
     pub fn is_empty(&self) -> bool {
         self.state.clips.is_empty()
+    }
+
+    /// True for a clip that shows one still picture: an image, or a freeze
+    /// frame.
+    pub fn is_still(&self, c: &Clip) -> bool {
+        c.freeze.is_some() || self.sources[c.source].image
     }
 
     /// Length of the whole edit.
@@ -642,6 +712,7 @@ impl Model {
                 look: None,
                 under_speech: None,
                 crop: None,
+                freeze: None,
                 duration: if src.image {
                     IMAGE_DEFAULT
                 } else {
@@ -755,6 +826,11 @@ impl Model {
             for c in gone {
                 if let Some(gap) = gap_in(s, c.lane, c.start) {
                     shift_after(s, c.lane, gap)?;
+                    // Cover boxes made room for a freeze frame, so they
+                    // close up again too.
+                    if c.freeze.is_some() {
+                        s.boxes.retain_mut(|b| b.remove_time(gap.0, gap.1));
+                    }
                 }
             }
             Ok(())
@@ -1189,12 +1265,106 @@ impl Model {
         self.move_clips(ids, t as i64 - earliest as i64)
     }
 
-    /// Changes how long an image clip shows. Later clips on the Video and
+    /// What a freeze frame at `t` would hold: the video clip there, and the
+    /// place in its file. At the end of the video or after it (music can go
+    /// on longer), that is its last picture.
+    pub fn freeze_at(&self, t: Ns) -> EditResult<(u64, Ns)> {
+        let videos = || self.clips().iter().filter(|c| c.lane == Lane::Video);
+        let c = videos()
+            .find(|c| c.start <= t && t < c.end())
+            .or_else(|| videos().find(|c| c.end() == t))
+            .or_else(|| videos().max_by_key(|c| c.end()).filter(|c| c.end() < t))
+            .ok_or("Put the red line on the video first.")?;
+        if self.is_still(c) {
+            return Err(
+                "This picture already stands still. Drag its right edge to show it longer.".into(),
+            );
+        }
+        let at = freeze_place(c, t.min(c.end()));
+        let picture = c.inpoint + c.source_offset(at - c.start);
+        Ok((
+            c.id,
+            if at == c.end() {
+                // Just before the end.
+                picture.saturating_sub(2_000_000).max(c.inpoint)
+            } else {
+                picture
+            },
+        ))
+    }
+
+    /// Stops the video clip `id` at `t` and holds the picture found at
+    /// `picture` in its file for `len`; then the video goes on. What comes
+    /// later on the Video and Audio tracks moves along, and so do cover
+    /// boxes. The MP3 track plays on, and so does an MP3 on the Audio track
+    /// that is playing at that moment. Returns the new clip.
+    pub fn freeze_frame(&mut self, id: u64, t: Ns, picture: Ns, len: Ns) -> EditResult<u64> {
+        let sources = self.sources.clone();
+        let len = len.max(MIN_LEN * 3);
+        self.edit(|s| {
+            let i = s
+                .clips
+                .iter()
+                .position(|c| c.id == id && c.lane == Lane::Video && c.freeze.is_none())
+                .ok_or("The video is not there any more.")?;
+            let c = &s.clips[i];
+            if t < c.start {
+                return Err("Put the red line on the video first.".into());
+            }
+            let at = freeze_place(c, t.min(c.end()));
+            let (first, last) = (at == c.start, at == c.end());
+            let frozen = Clip {
+                id: s.next_id + 1,
+                linked: false,
+                start: at,
+                inpoint: 0,
+                duration: len,
+                speed: 1.0,
+                volume: 1.0,
+                enter: c.enter.clone().filter(|_| first),
+                leave: c.leave.clone().filter(|_| last),
+                under_speech: None,
+                freeze: Some(picture),
+                ..c.clone()
+            };
+            s.next_id += 1;
+            // The freeze frame is now the outer end, so it has the transition.
+            if first {
+                s.clips[i].enter = None;
+            }
+            if last {
+                s.clips[i].leave = None;
+            }
+            // Cut the video, and any separated sound of a video there.
+            let cut: Vec<u64> = s
+                .clips
+                .iter()
+                .filter(|c| c.lane != Lane::Music && c.contains_strictly(at))
+                .filter(|c| sources[c.source].has_video)
+                .map(|c| c.id)
+                .collect();
+            if !cut.is_empty() {
+                split_in(s, &cut, at)?;
+            }
+            for c in s.clips.iter_mut() {
+                if c.lane != Lane::Music && c.start + MIN_LEN > at {
+                    c.start += len;
+                }
+            }
+            for b in &mut s.boxes {
+                b.insert_time(at, len);
+            }
+            let id = frozen.id;
+            s.clips.push(frozen);
+            Ok(id)
+        })
+    }
+
+    /// Changes how long an image or a freeze frame shows. Later clips on the Video and
     /// Audio tracks move with it so picture and sound stay together; the MP3
     /// track is left as it is.
     pub fn set_image_length(&mut self, id: u64, length: Ns) -> EditResult<()> {
-        let is_image = self.clip(id).is_some_and(|c| self.sources[c.source].image);
-        if !is_image {
+        if !self.clip(id).is_some_and(|c| self.is_still(c)) {
             return Err("Only pictures can be made longer or shorter.".into());
         }
         let length = length.max(MIN_LEN * 3);
@@ -1210,6 +1380,15 @@ impl Model {
                 return Err("The length did not change.".into());
             }
             s.clips[i].duration = length;
+            if s.clips[i].freeze.is_some() {
+                if new_end > old_end {
+                    for b in &mut s.boxes {
+                        b.insert_time(old_end, new_end - old_end);
+                    }
+                } else {
+                    s.boxes.retain_mut(|b| b.remove_time(new_end, old_end));
+                }
+            }
             for c in s.clips.iter_mut() {
                 if c.id != id && c.lane != Lane::Music && c.start >= old_end {
                     c.start = c.start + new_end - old_end;
@@ -1371,11 +1550,25 @@ impl Model {
                 .get(c.source)
                 .ok_or("The project refers to a file it doesn't list.")?;
             // A file can read a few milliseconds shorter on another system: trim to fit.
-            if c.inpoint >= src.duration {
+            let length = if c.freeze.is_some() {
+                IMAGE_SOURCE_LEN
+            } else {
+                src.duration
+            };
+            if c.inpoint >= length {
                 return Err(format!(
                     "{} is shorter than when it was edited.",
                     src.file_name()
                 ));
+            }
+            if let Some(at) = c.freeze {
+                if !src.has_video || src.image {
+                    return Err(format!("{} is not a video.", src.file_name()));
+                }
+                c.freeze = Some(at.min(src.duration));
+                c.speed = 1.0;
+                c.linked = false;
+                c.lane = Lane::Video;
             }
             c.speed = c.speed.clamp(MIN_SPEED, MAX_SPEED);
             c.volume = c.volume.clamp(0.0, crate::volume::MAX_VOLUME);
@@ -1383,7 +1576,7 @@ impl Model {
             c.crop = c.crop.map(Rect::clamped);
             c.duration = c
                 .duration
-                .min(((src.duration - c.inpoint) as f64 / c.speed) as Ns);
+                .min(((length - c.inpoint) as f64 / c.speed) as Ns);
             if c.linked && !(src.has_video && src.has_audio) {
                 c.linked = false;
             }
@@ -1419,6 +1612,18 @@ impl Model {
             undo: Vec::new(),
             redo: Vec::new(),
         })
+    }
+}
+
+/// Where on the timeline a freeze frame at `t` goes: at `t`, or at the start
+/// or end of the clip when that is (almost) there.
+fn freeze_place(c: &Clip, t: Ns) -> Ns {
+    if c.contains_strictly(t) {
+        t
+    } else if t.saturating_sub(c.start) < c.end().saturating_sub(t) {
+        c.start
+    } else {
+        c.end()
     }
 }
 
@@ -1481,7 +1686,10 @@ fn set_speed_in(s: &mut State, sources: &[Source], ids: &[u64], speed: f64) -> E
         ));
     }
     let mut targets: Vec<usize> = (0..s.clips.len())
-        .filter(|&i| ids.contains(&s.clips[i].id) && !sources[s.clips[i].source].image)
+        .filter(|&i| {
+            let c = &s.clips[i];
+            ids.contains(&c.id) && c.freeze.is_none() && !sources[c.source].image
+        })
         .collect();
     if targets.is_empty() {
         return Err("Select a video or sound clip, or mark a range, to change its speed.".into());
@@ -2475,5 +2683,159 @@ mod tests {
         assert!(m.place_clips(&[speech], 0, Some(Lane::Music)).is_err());
         m.undo();
         assert_eq!(m.clip(speech).unwrap().lane, Lane::Audio);
+    }
+
+    /// Freezes at `t` for 3 s, without looking in the file.
+    fn freeze(m: &mut Model, t: Ns) -> u64 {
+        let (id, picture) = m.freeze_at(t).unwrap();
+        m.freeze_frame(id, t, picture, FREEZE_DEFAULT).unwrap()
+    }
+
+    #[test]
+    fn freeze_frame_goes_between_the_two_halves() {
+        let (mut m, v) = one_video(); // 10 s, linked
+        let song = m.add_source(source("song.mp3", 20, false, true));
+        m.append(song).unwrap();
+        let f = freeze(&mut m, 4 * SECOND);
+        let s = |a: u64, b: u64| (a, b);
+        assert_eq!(spans(&m, Lane::Video), [s(0, 4), s(4, 7), s(7, 13)]);
+        // No sound during the freeze; the music plays on.
+        assert_eq!(spans(&m, Lane::Audio), [s(0, 4), s(7, 13)]);
+        assert_eq!(spans(&m, Lane::Music), [s(0, 20)]);
+        let c = m.clip(f).unwrap();
+        assert_eq!(c.freeze, Some(4 * SECOND));
+        assert!(m.is_still(c) && !m.has_sound(f));
+        assert_eq!(m.clips().last().unwrap().inpoint, 4 * SECOND);
+        // It stands still already, and has no speed.
+        assert!(m.freeze_at(5 * SECOND).is_err());
+        assert!(m.set_speed(&[f], 2.0).is_err());
+        // Longer and shorter, like a picture.
+        m.set_image_length(f, 5 * SECOND).unwrap();
+        assert_eq!(spans(&m, Lane::Video)[2], s(9, 15));
+        m.set_image_length(f, 2 * SECOND).unwrap();
+        assert_eq!(spans(&m, Lane::Video)[2], s(6, 12));
+        // Both halves of a cut one hold the same picture.
+        m.split(&[f], 5 * SECOND).unwrap();
+        assert_eq!(
+            m.clips()
+                .iter()
+                .filter(|c| c.freeze == Some(4 * SECOND))
+                .count(),
+            2
+        );
+        // Saved and opened again.
+        let text = serde_json::to_string(&m.to_file()).unwrap();
+        let file: ProjectFile = serde_json::from_str(&text).unwrap();
+        let again = Model::from_file(&file, m.sources.clone()).unwrap();
+        assert_eq!(again.clips(), m.clips());
+        // One undo each.
+        for _ in 0..4 {
+            m.undo();
+        }
+        assert_eq!(spans(&m, Lane::Video), [s(0, 10)]);
+        assert_eq!(m.clip(v).unwrap().duration, 10 * SECOND);
+    }
+
+    #[test]
+    fn freeze_frame_at_the_ends_of_a_clip() {
+        let (mut m, v) = one_video();
+        m.set_transition(&[v], Side::Start, Some("fade")).unwrap();
+        m.set_transition(&[v], Side::End, Some("fade")).unwrap();
+        // The red line at the very end holds the last picture, and the fade
+        // moves to the new end.
+        let f = freeze(&mut m, 10 * SECOND);
+        let c = m.clip(f).unwrap();
+        assert_eq!((c.start, c.end()), (10 * SECOND, 13 * SECOND));
+        assert!(c.freeze.unwrap() < 10 * SECOND);
+        assert!(c.leave.is_some() && c.enter.is_none());
+        assert!(m.clip(v).unwrap().leave.is_none());
+        let f = freeze(&mut m, 0);
+        let c = m.clip(f).unwrap();
+        assert_eq!((c.start, c.end(), c.freeze), (0, 3 * SECOND, Some(0)));
+        assert!(c.enter.is_some() && m.clip(v).unwrap().enter.is_none());
+        assert_eq!(m.clip(v).unwrap().start, 3 * SECOND);
+        // After the end, where only music plays: the end as well.
+        m.undo();
+        m.undo();
+        let f = freeze(&mut m, 60 * SECOND);
+        assert_eq!(m.clip(f).unwrap().start, 10 * SECOND);
+        // Nothing to freeze.
+        assert!(m.freeze_at(60 * SECOND).is_err(), "already still");
+        assert!(Model::new().freeze_at(0).is_err());
+    }
+
+    #[test]
+    fn separated_sound_stops_for_a_freeze_but_speech_goes_on() {
+        let (mut m, v) = one_video();
+        m.ungroup(&[v]).unwrap();
+        freeze(&mut m, 4 * SECOND);
+        let s = |a: u64, b: u64| (a, b);
+        assert_eq!(spans(&m, Lane::Audio), [s(0, 4), s(7, 13)]);
+
+        let (mut m, v) = one_video();
+        let sound = m.ungroup(&[v]).unwrap();
+        m.delete(&sound).unwrap();
+        let speech = m.add_source(source("speech.mp3", 8, false, true));
+        let speech = m.append(speech).unwrap();
+        m.place_clips(&[speech], 0, Some(Lane::Audio)).unwrap();
+        freeze(&mut m, 4 * SECOND);
+        assert_eq!(spans(&m, Lane::Audio), [s(0, 8)]);
+    }
+
+    #[test]
+    fn titles_and_boxes_keep_their_place_around_a_freeze() {
+        let (mut m, _) = one_video();
+        let before = m.add_title(title_at(2 * SECOND)).unwrap();
+        let there = m.add_title(title_at(4 * SECOND)).unwrap();
+        let after = m.add_title(title_at(6 * SECOND)).unwrap();
+        // A box that moves from left to right during the first 8 seconds.
+        let key = |t: u64, x: f64| BoxKey {
+            t: t * SECOND,
+            x,
+            y: 0.0,
+            w: 0.1,
+            h: 0.1,
+            visible: true,
+        };
+        let b = m
+            .add_box(CoverBox {
+                id: 0,
+                x: 0.0,
+                y: 0.0,
+                w: 0.1,
+                h: 0.1,
+                color: 0,
+                round: false,
+                start: 0,
+                end: Some(8 * SECOND),
+                keys: vec![key(0, 0.0), key(8, 0.8)],
+            })
+            .unwrap();
+        let old = m.cover_box(b).unwrap().clone();
+        let f = freeze(&mut m, 4 * SECOND);
+        let start = |m: &Model, id| m.title(id).unwrap().start;
+        assert_eq!(start(&m, before), 2 * SECOND);
+        assert_eq!(start(&m, there), 4 * SECOND, "over the frozen picture");
+        assert_eq!(start(&m, after), 9 * SECOND);
+        // The box waits with the picture, also when that gets longer.
+        let check = |m: &Model, hold: Ns| {
+            let b = m.cover_box(b).unwrap();
+            let x = |t: Ns| b.rect_at(t).x;
+            for i in 0..80 {
+                let t = i * SECOND / 10;
+                let now = if t <= 4 * SECOND { t } else { t + hold };
+                assert!((x(now) - old.rect_at(t).x).abs() < 1e-3, "{t}");
+            }
+            assert!((x(4 * SECOND + hold / 2) - 0.4).abs() < 1e-6);
+            assert_eq!(b.end, Some(8 * SECOND + hold));
+        };
+        check(&m, 3 * SECOND);
+        m.set_image_length(f, 6 * SECOND).unwrap();
+        check(&m, 6 * SECOND);
+        m.set_image_length(f, SECOND).unwrap();
+        check(&m, SECOND);
+        // Taking the freeze away puts the box back too.
+        m.ripple_delete(&[f]).unwrap();
+        check(&m, 0);
     }
 }

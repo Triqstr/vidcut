@@ -22,6 +22,8 @@ mod crop_window;
 mod effects_menu;
 #[path = "window_files.rs"]
 mod files;
+#[path = "window_freeze.rs"]
+mod freeze;
 #[path = "window_fullscreen.rs"]
 mod full_screen;
 #[path = "window_speech.rs"]
@@ -104,6 +106,8 @@ struct Inner {
     settle_count: Cell<u64>,
     /// An edit is waiting to reach the preview.
     resync: Cell<bool>,
+    /// Reading the picture for a freeze frame.
+    freezing: Cell<bool>,
     /// Where the project was last saved or opened from.
     project_path: RefCell<Option<PathBuf>>,
     /// Changed since the last save.
@@ -190,6 +194,7 @@ pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("fade-in", &["f"], |w| w.toggle_fade(Side::Start)),
     ("fade-out", &["<Shift>f"], |w| w.toggle_fade(Side::End)),
     ("crop", &["z"], |w| w.choose_crop()),
+    ("freeze", &["h"], |w| w.freeze_frame()),
     ("transition-length", &[], |w| w.choose_transition_length()),
     ("help", &["F1"], |w| {
         crate::help::show(w.inner.window.upcast_ref(), 0)
@@ -449,6 +454,7 @@ impl VidCutWindow {
                 settling: Cell::new(false),
                 settle_count: Cell::new(0),
                 resync: Cell::new(false),
+                freezing: Cell::new(false),
                 project_path: RefCell::new(None),
                 dirty: Cell::new(false),
                 closing: Cell::new(false),
@@ -1400,7 +1406,7 @@ impl VidCutWindow {
                 .selection
                 .iter()
                 .filter_map(|&id| model.clip(id))
-                .filter(|c| !model.sources[c.source].image)
+                .filter(|c| !model.is_still(c))
                 .collect();
             if let Some(first) = picked.first() {
                 let what = if picked.len() == 1 {
@@ -1704,7 +1710,9 @@ impl VidCutWindow {
         ] {
             enable(name, has);
         }
-        enable("crop", model.clips().iter().any(|c| c.lane == Lane::Video));
+        let video = model.clips().iter().any(|c| c.lane == Lane::Video);
+        enable("crop", video);
+        enable("freeze", video);
         enable("export", has && inner.export.borrow().is_none());
         enable("ungroup", linked);
         enable("group-clips", model.can_group(&view.selection));
@@ -1748,11 +1756,10 @@ impl VidCutWindow {
         enable("ripple", selected);
         enable(
             "speed",
-            view.selection.iter().any(|&id| {
-                model
-                    .clip(id)
-                    .is_some_and(|c| !model.sources[c.source].image)
-            }) || (view.selection.is_empty() && view.marked_range().is_some()),
+            view.selection
+                .iter()
+                .any(|&id| model.clip(id).is_some_and(|c| !model.is_still(c)))
+                || (view.selection.is_empty() && view.marked_range().is_some()),
         );
         enable("to-playhead", selected || title_sel);
         // With nothing selected these move the red line instead.
@@ -2173,6 +2180,7 @@ fn menu_button() -> gtk::MenuButton {
     titles.append(Some("Change title…"), Some("vc.edit-title"));
     titles.append_item(&item("Delete title", "vc.delete-title", "Delete"));
     let shape = gio::Menu::new();
+    shape.append_item(&item("Freeze frame", "vc.freeze", "h"));
     shape.append_item(&item("Zoom and crop…", "vc.crop", "z"));
     menu.append_section(Some("Picture"), &shape);
     menu.append_section(Some("Titles"), &titles);

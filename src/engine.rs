@@ -86,6 +86,7 @@ struct Placed {
     leave: Option<Transition>,
     look: Option<String>,
     crop: Option<Rect>,
+    freeze: Option<Ns>,
     /// Goes down under speech somewhere. (Where, is in its `SoundCurve`.)
     dips: bool,
 }
@@ -104,6 +105,7 @@ impl Placed {
             leave: c.leave.clone(),
             look: c.look.clone(),
             crop: c.crop,
+            freeze: c.freeze,
             dips: model.music_gains(c).is_some(),
         }
     }
@@ -434,14 +436,22 @@ impl Engine {
             };
             // A picture always starts at its (only) frame.
             let mut inpoint = if source.image { 0 } else { clip.inpoint };
-            let sped = !source.image && (clip.speed - 1.0).abs() > 1e-6;
+            let mut speed = clip.speed;
+            // A freeze frame is a moment of the video, slowed down until it
+            // lasts as long as the clip.
+            if let Some(at) = clip.freeze {
+                inpoint = at.min(source.duration.saturating_sub(MOMENT));
+                speed = MOMENT as f64 / clip.duration.max(MOMENT) as f64;
+            }
+            let source_len = (clip.duration as f64 * speed).round() as Ns;
+            let sped = !source.image && (speed - 1.0).abs() > 1e-6;
             // A sped-up piece that runs to the end of the file can come out a
             // hair longer than the file, by rounding (the sound's speed has
             // only 7 digits), and GES then refuses it. Starting that much
             // earlier makes it fit.
-            let hair = clip.source_len() / 10_000_000 + 10;
+            let hair = source_len / 10_000_000 + 10;
             if sped {
-                let latest = source.duration.saturating_sub(clip.source_len() + hair);
+                let latest = source.duration.saturating_sub(source_len + hair);
                 if inpoint.saturating_sub(latest) <= 2 * hair {
                     inpoint = inpoint.min(latest);
                 }
@@ -450,8 +460,7 @@ impl Engine {
             // file it plays, then the speed effect is added and the timeline
             // length set (GES checks the file is long enough at each step).
             let place_len = if sped {
-                clip.source_len()
-                    .min(source.duration.saturating_sub(inpoint))
+                source_len.min(source.duration.saturating_sub(inpoint))
             } else {
                 clip.duration
             };
@@ -490,7 +499,8 @@ impl Engine {
             if crop.is_some() {
                 picture.push(CROP.to_string());
             }
-            if painter.is_some() {
+            let frozen = clip.freeze.is_some();
+            if painter.is_some() && !frozen {
                 picture.push(PAINT.to_string());
             }
             if sped && tracks.contains(ges::TrackType::VIDEO) {
@@ -498,9 +508,13 @@ impl Engine {
                 // section from the middle of a file froze, then jumped
                 // ahead. "single-segment" makes everything start at 0.
                 picture.push(format!(
-                    "identity name=whole single-segment=true ! videorate name=rate rate={}",
-                    clip.speed
+                    "identity name=whole single-segment=true ! videorate name=rate rate={speed}"
                 ));
+            }
+            // A freeze frame has only one frame of its own: its transitions
+            // are painted on the repeats.
+            if painter.is_some() && frozen {
+                picture.push(PAINT.to_string());
             }
             if !picture.is_empty() {
                 let effect = ges::Effect::new(&picture.join(" ! ")).map_err(|e| e.to_string())?;
@@ -508,20 +522,20 @@ impl Engine {
                     .add(&effect)
                     .map_err(|e| format!("Cannot add an effect to {}: {e}", source.file_name()))?;
                 if sped {
-                    hold_last_picture(&effect, clip.speed)?;
+                    hold_last_picture(&effect, speed)?;
                 }
                 if let Some((frame, format)) = crop {
                     crop_picture(&effect, &ges_clip, frame, format)?;
                 }
                 if let Some(painter) = painter {
-                    paint_effects(&effect, painter, if sped { clip.speed } else { 1.0 })?;
+                    paint_effects(&effect, painter, if sped { speed } else { 1.0 }, frozen)?;
                 }
             }
             if sped {
                 let mut effects = Vec::new();
                 if tracks.contains(ges::TrackType::AUDIO) {
                     // "tempo" changes speed but keeps voices at their normal pitch.
-                    effects.push(format!("pitch tempo={}", clip.speed));
+                    effects.push(format!("pitch tempo={speed}"));
                 }
                 for desc in effects {
                     let effect = ges::Effect::new(&desc).map_err(|e| e.to_string())?;
@@ -1094,6 +1108,91 @@ pub fn waveform(uri: &str) -> Result<Waveform, String> {
     Ok(wave)
 }
 
+/// How much of the video file a freeze frame uses: well within one frame.
+const MOMENT: Ns = 1_000_000;
+
+/// Where in a video file to hold the picture that shows at `t`, so that the
+/// `MOMENT` from there is all inside that one picture. After the last picture
+/// of the file (its sound can be longer), that is the last one.
+/// Takes a moment: run it off the main thread.
+pub fn moment_of_picture(uri: &str, t: Ns) -> Result<Ns, String> {
+    let bad = "Cannot read the picture at the red line.";
+    let pipeline = gst::parse::launch(
+        "uridecodebin name=file caps=video/x-raw \
+         ! appsink name=sink sync=false max-buffers=2",
+    )
+    .map_err(|e| e.to_string())?
+    .downcast::<gst::Pipeline>()
+    .map_err(|_| bad)?;
+    let pipeline = StopLater(pipeline);
+    let file = pipeline.0.by_name("file").ok_or(bad)?;
+    file.set_property("uri", uri);
+    let sink = pipeline
+        .0
+        .by_name("sink")
+        .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+        .ok_or(bad)?;
+    let ready = || {
+        let (result, state, _) = pipeline.0.state(gst::ClockTime::from_seconds(15));
+        result.is_ok() && state == gst::State::Paused
+    };
+    let _ = pipeline.0.set_state(gst::State::Paused);
+    if !ready() {
+        return Err(bad.into());
+    }
+    // From when to when a picture shows. Its start is not before the place
+    // that was asked for: the reader trims it.
+    let span = |s: &gst::Sample| -> Option<(Ns, Ns)> {
+        let segment = s.segment()?.downcast_ref::<gst::ClockTime>()?;
+        let buffer = s.buffer()?;
+        let from = segment.to_stream_time(buffer.pts()?)?.nseconds();
+        let len = buffer.duration().map_or(SECOND / 60, |d| d.nseconds());
+        Some((from, from + len))
+    };
+    // Rounding can put `t` a hair before the picture it should start.
+    let t = t + MOMENT / 2;
+    // Further and further back, until there is a picture.
+    for back in [0, SECOND / 5, SECOND, 5 * SECOND, t] {
+        let from = t.saturating_sub(back);
+        let seek = gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE;
+        let _ = pipeline.0.set_state(gst::State::Paused);
+        if pipeline
+            .0
+            .seek_simple(seek, gst::ClockTime::from_nseconds(from))
+            .is_err()
+        {
+            continue;
+        }
+        let _ = pipeline.0.set_state(gst::State::Playing);
+        let mut found = None;
+        while let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_seconds(15)) {
+            match span(&sample) {
+                Some((a, _)) if a > t && found.is_some() => break,
+                Some(s) => found = Some(s),
+                None => {}
+            }
+            if found.is_some_and(|(_, b)| b > t) {
+                break;
+            }
+        }
+        if let Some((a, b)) = found {
+            // The middle of what is left of the picture.
+            let a = if b > t { a.max(t) } else { a };
+            return Ok(((a + b).saturating_sub(MOMENT) / 2).min(b.saturating_sub(MOMENT)));
+        }
+    }
+    Err(bad.into())
+}
+
+/// A pipeline that is always stopped again, also after an error.
+struct StopLater(gst::Pipeline);
+
+impl Drop for StopLater {
+    fn drop(&mut self) {
+        let _ = self.0.set_state(gst::State::Null);
+    }
+}
+
 /// A slowed-down clip shows each picture for several frames, but videorate
 /// makes only one or a few of the last picture. Under a box or a title, the
 /// missing frames were black. Adds them.
@@ -1236,14 +1335,7 @@ pub fn still(uri: &str, t: Ns) -> Result<Still, String> {
     .map_err(|e| e.to_string())?
     .downcast::<gst::Pipeline>()
     .map_err(|_| "Cannot read the picture.")?;
-    // Always stopped again, also after an error.
-    struct Stop(gst::Pipeline);
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            let _ = self.0.set_state(gst::State::Null);
-        }
-    }
-    let pipeline = Stop(pipeline);
+    let pipeline = StopLater(pipeline);
     let file = pipeline
         .0
         .by_name("file")
@@ -1307,24 +1399,55 @@ const PAINT: &str = "videoconvert ! video/x-raw,format={I420,A420} ! identity na
 /// Paints a clip's transitions and look on its frames as they pass. The
 /// frames are only touched while there is something to change, so the rest of
 /// the clip plays as if it had no effects.
-fn paint_effects(effect: &ges::Effect, mut painter: Painter, speed: f64) -> Result<(), String> {
+/// `after_speed`: they are painted after the speed change, not before it.
+fn paint_effects(
+    effect: &ges::Effect,
+    mut painter: Painter,
+    speed: f64,
+    after_speed: bool,
+) -> Result<(), String> {
     use gst_video::prelude::*;
-    let pad = effect
+    let bin = effect
         .element()
         .and_then(|e| e.downcast::<gst::Bin>().ok())
-        .and_then(|b| b.by_name("effect-painter"))
+        .ok_or("Cannot show an effect")?;
+    // After the speed change times count from where playback started, so
+    // remember how far into the clip that was.
+    let began = Arc::new(AtomicU64::new(0));
+    if after_speed {
+        let began = began.clone();
+        bin.by_name("whole")
+            .and_then(|e| e.static_pad("sink"))
+            .ok_or("Cannot show an effect")?
+            .add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if let Some(gst::EventView::Segment(s)) = info.event().map(|e| e.view())
+                    && let Some(s) = s.segment().downcast_ref::<gst::ClockTime>()
+                    && let Some(t) = s.start().and_then(|t| s.to_stream_time(t))
+                {
+                    let t = t.nseconds() as f64 / speed;
+                    began.store(t as u64, Ordering::Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            });
+    }
+    let pad = bin
+        .by_name("effect-painter")
         .and_then(|i| i.static_pad("src"))
         .ok_or("Cannot show an effect: no painter")?;
     let mut format: Option<(gst::Caps, gst_video::VideoInfo)> = None;
     let painter = std::sync::Mutex::new(move |pad: &gst::Pad, buffer: &mut gst::Buffer| {
-        // Stream time runs from 0 at the start of the clip (whichever part
-        // of the file it plays), at the file's own speed.
-        let segment = pad.sticky_event::<gst::event::Segment>(0)?;
-        let t = segment
-            .segment()
-            .downcast_ref::<gst::ClockTime>()?
-            .to_stream_time(buffer.pts())?;
-        let t = (t.nseconds() as f64 / speed) as Ns;
+        let t = if after_speed {
+            began.load(Ordering::Relaxed) + buffer.pts()?.nseconds()
+        } else {
+            // Stream time runs from 0 at the start of the clip (whichever
+            // part of the file it plays), at the file's own speed.
+            let segment = pad.sticky_event::<gst::event::Segment>(0)?;
+            let t = segment
+                .segment()
+                .downcast_ref::<gst::ClockTime>()?
+                .to_stream_time(buffer.pts())?;
+            (t.nseconds() as f64 / speed) as Ns
+        };
         if !painter.changes(t) {
             return None;
         }
@@ -2688,5 +2811,188 @@ mod tests {
             }
         }
         std::fs::remove_file(&talk).ok();
+    }
+
+    fn freeze(m: &mut Model, t: Ns, len: Ns) -> u64 {
+        let (id, place) = m.freeze_at(t).unwrap();
+        let uri = m.sources[m.clip(id).unwrap().source].uri.clone();
+        let picture = moment_of_picture(&uri, place).unwrap();
+        m.freeze_frame(id, t, picture, len).unwrap()
+    }
+
+    fn counter_bars(buf: &[u8], stride: usize, w: usize, h: usize) -> i64 {
+        let row = &buf[(h / 2) * stride..];
+        (0..10)
+            .filter(|bit| row[bit * w / 10 + w / 20] > 128)
+            .map(|bit| 1 << bit)
+            .sum()
+    }
+
+    #[test]
+    fn finds_the_picture_to_freeze() {
+        let _ges = init();
+        let uri = gst::glib::filename_to_uri(media("counter.mp4"), None).unwrap();
+        for i in [0, 1, 7, 50, 119] {
+            // At the start of a picture, halfway, and just before the next.
+            for into in [0, 16_000_000, 32_000_000] {
+                let t = i * SECOND / 30 + into;
+                let found = moment_of_picture(&uri, t).unwrap();
+                let (a, b) = (i * SECOND / 30, (i + 1) * SECOND / 30);
+                assert!(
+                    a <= found && found + MOMENT <= b + 1,
+                    "picture {i}+{into}: {found}"
+                );
+            }
+        }
+        // After the last picture: that one.
+        let found = moment_of_picture(&uri, 6 * SECOND).unwrap();
+        assert!((119 * SECOND / 30..4 * SECOND).contains(&found), "{found}");
+        assert!(moment_of_picture("file:///nothing.mp4", 0).is_err());
+    }
+
+    #[test]
+    fn freeze_frame_holds_exactly_one_picture() {
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("counter.mp4")).unwrap()); // 4 s, 30 fps
+        m.append(v).unwrap();
+        freeze(&mut m, 2 * SECOND, 3 * SECOND);
+        let end = m.duration();
+        freeze(&mut m, end, SECOND);
+        let mut frames: Vec<u32> = export_and_look(&m, "freeze", counter_bars)
+            .into_iter()
+            .map(|n| n as u32)
+            .collect();
+        check_frame_count(&mut frames, 240); // 2 + 3 + 2 + 1 s
+        for (i, &n) in frames.iter().enumerate() {
+            let want = match i {
+                0..60 => i,
+                60..150 => 60,
+                150..210 => i - 90,
+                _ => 119,
+            };
+            let near = if (60..150).contains(&i) || i >= 210 {
+                0
+            } else {
+                1
+            };
+            assert!(
+                (n as i64 - want as i64).abs() <= near,
+                "frame {i} shows picture {n}, expected {want}: {frames:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn freeze_frame_of_a_sped_up_clip_is_silent_and_can_fade() {
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("counter.mp4")).unwrap());
+        let id = m.append(v).unwrap();
+        m.set_speed(&[id], 2.0).unwrap(); // 2 s
+        let f = freeze(&mut m, SECOND, 2 * SECOND);
+        m.set_transition(&[f], crate::model::Side::End, Some("fade"))
+            .unwrap();
+        let brightest = export_and_look(&m, "freeze-fade", |buf, stride, w, h| {
+            (
+                *buf[(h / 2) * stride..][..w].iter().max().unwrap(),
+                counter_bars(buf, stride, w, h),
+            )
+        });
+        for (i, &(light, n)) in brightest.iter().enumerate().take(90).skip(30) {
+            match i {
+                30..59 => assert_eq!(n, 60, "frame {i}"),
+                // Half faded, then black.
+                75 => assert!((90..170).contains(&light), "{light}"),
+                89 => assert!(light < 30, "{light}"),
+                _ => {}
+            }
+        }
+        assert!(brightest[92].0 > 200, "the video goes on");
+
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("sample.mp4")).unwrap()); // 2 s
+        m.append(v).unwrap();
+        freeze(&mut m, SECOND, SECOND);
+        let (_, sound) = export_and_measure(&m, "freeze-sound");
+        let avg = |a: usize, b: usize| {
+            let part = &sound.rms
+                [a * BLOCKS_PER_SECOND as usize / 10..b * BLOCKS_PER_SECOND as usize / 10];
+            part.iter().sum::<f32>() / part.len() as f32
+        };
+        let (before, during, after) = (avg(3, 8), avg(12, 18), avg(23, 28));
+        assert!(before > 0.01 && after > 0.01, "{before} {after}");
+        assert!(during < 0.002, "{during}");
+    }
+
+    /// What the preview shows after jumping to a moment, as when the red
+    /// line is put there.
+    #[test]
+    fn preview_can_start_inside_a_freeze_frame() {
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("counter.mp4")).unwrap());
+        m.append(v).unwrap();
+        let f = freeze(&mut m, 2 * SECOND + 10_000_000, 3 * SECOND);
+        m.set_transition(&[f], crate::model::Side::End, Some("fade"))
+            .unwrap();
+        e.sync(&m).unwrap();
+        let bin = gst::parse::bin_from_description(
+            "videoconvert ! video/x-raw,format=GRAY8 ! appsink name=sink sync=false max-buffers=2",
+            true,
+        )
+        .unwrap();
+        let sink = bin.by_name("sink").unwrap();
+        let sink = sink.downcast::<gst_app::AppSink>().unwrap();
+        let pipeline = ges::Pipeline::new();
+        pipeline.set_timeline(e.timeline()).unwrap();
+        pipeline.set_property("video-sink", &bin);
+        let silence = gst::ElementFactory::make("fakesink").build().unwrap();
+        pipeline.set_property("audio-sink", &silence);
+        let stop = StopLater(pipeline.clone().upcast());
+        pipeline.set_state(gst::State::Paused).unwrap();
+        let wait = gst::ClockTime::from_seconds(10);
+        pipeline.state(wait).0.unwrap();
+        // Frame numbers; the fade makes the last one's bars half as bright.
+        for (ms, want, light) in [
+            (2500, 60, 200..256),
+            (3900, 60, 200..256),
+            (4510, 60, 90..170),
+            (5100, 63, 200..256),
+        ] {
+            pipeline
+                .seek_simple(
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                    gst::ClockTime::from_mseconds(ms),
+                )
+                .unwrap();
+            pipeline.state(wait).0.unwrap();
+            // The picture from before the jump can still come first.
+            let to = gst::ClockTime::from_mseconds(ms);
+            let sample = loop {
+                let sample = sink.try_pull_preroll(wait).expect("a picture");
+                if sample.buffer().unwrap().pts() == Some(to) {
+                    break sample;
+                }
+            };
+            let s = sample.caps().unwrap().structure(0).unwrap().to_owned();
+            let (w, h) = (
+                s.get::<i32>("width").unwrap() as usize,
+                s.get::<i32>("height").unwrap() as usize,
+            );
+            let buf = sample.buffer().unwrap().map_readable().unwrap();
+            let row = &buf[(h / 2) * w.div_ceil(4) * 4..][..w];
+            let top = *row.iter().max().unwrap() as i32;
+            assert!(light.contains(&top), "{ms} ms: {top}");
+            let n: i32 = (0..10)
+                .filter(|b| row[b * w / 10 + w / 20] as i32 > top / 2)
+                .map(|b| 1 << b)
+                .sum();
+            assert!((n - want).abs() <= (ms > 5000) as i32, "{ms} ms shows {n}");
+        }
+        drop(stop);
     }
 }

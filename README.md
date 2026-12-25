@@ -55,6 +55,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Begin or end a clip another way: fade to white, wipe, curtains, circle, blinds, clock | Menu ▸ Start transition / End transition | |
 | Change how long fades and transitions take | Menu ▸ Transition length… | |
 | Change a clip's colours: black and white, sepia, old film, warm, cool, vivid, faded, dark corners | Menu ▸ Picture look | |
+| Freeze frame: hold the picture at the red line for 3 seconds, then go on (drag its right edge to change how long) | Menu ▸ Freeze frame | H |
 | Zoom and crop: drag a frame around the part of the picture that should fill the screen | Menu ▸ Zoom and crop… | Z |
 | Cover part of the picture with a coloured box (drag to move, drag the corner to resize; as many as you like) | Menu ▸ Add cover box | B |
 | Make a box follow something that moves: move the red line on and drag the box again (it glides in between); hide/show it from the red line | drag; Menu ▸ Hide/Show box from here | |
@@ -87,7 +88,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.18.0_amd64.deb
+    sudo apt install ./vidcut_0.19.0_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 
@@ -132,7 +133,7 @@ VidCut is in **alpha**. That means:
 - The features listed above work, but only a few people (mostly the author)
   have used it, so there are probably bugs no one has found yet.
 - New features are added often, and things may still change.
-- Version numbers start with **0** (for example 0.18.0) until VidCut reaches
+- Version numbers start with **0** (for example 0.19.0) until VidCut reaches
   1.0. Before 1.0, an update may change how things work.
 
 Goals before 1.0:

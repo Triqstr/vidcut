@@ -302,6 +302,34 @@ A new transition takes 1 second. Select the clip and choose <b>Menu ▸ Transiti
 • Effects are saved with the project, and Undo works on them. Your files are never changed.",
     },
     Topic {
+        title: "Freeze frame",
+        actions: &["freeze"],
+        body: "The video stands still for a few seconds and then goes on, for example to give people time to read a title or look at something.
+
+<b>Freeze the picture</b>
+1. Put the red line on the picture you want to hold. Comma and period step one frame at a time (press Esc first, so nothing is selected).
+2. Choose <b>Menu ▸ Freeze frame</b> (or press H).
+The held picture shows for 3 seconds. It is the orange clip that says “(freeze frame)”.
+
+<b>Change how long it holds</b>
+Drag its right edge (the cursor changes to ↔). What comes after moves along.
+
+<b>Hold the end of the video</b>
+Press End to go to the end, then H. The last picture stays on, also when your music is longer than the video. If the video had a fade out, the held picture fades out instead.
+
+<b>Put a title over it</b>
+Leave the red line at the start of the freeze and press T. A title that already started there stays there too.
+
+<b>Take it away</b>
+Click it and press Shift+Delete (<b>Delete + close</b>). The two halves of the video join up again.
+
+<b>Good to know</b>
+• The video's own sound is silent during the freeze, and goes on after it.
+• Music on the MP3 track plays on. So does an MP3 on the Audio track that is playing at that moment, so you can keep talking over the held picture. Check that what you say later still fits: the video now comes later.
+• You can zoom in on the held picture (Z), give it a look, or fade it.
+• Cover boxes wait with the picture and then go on.",
+    },
+    Topic {
         title: "Zoom and crop",
         actions: &["crop"],
         body: "Make one part of the picture fill the whole screen, for example to bring something closer or to cut off an ugly edge.

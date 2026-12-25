@@ -169,6 +169,8 @@ impl VidCutWindow {
             };
             let at = if source.image {
                 0
+            } else if let Some(at) = clip.freeze {
+                at
             } else {
                 clip.inpoint + clip.source_offset(into)
             };

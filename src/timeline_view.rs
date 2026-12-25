@@ -198,7 +198,7 @@ pub fn title_at(model: &Model, view: &ViewState, x: f64, y: f64) -> Option<(u64,
 }
 
 /// What is at content position (x, y).
-/// The picture clip whose right edge is under (x, y), if any. Dragging that
+/// The picture or freeze frame whose right edge is under (x, y), if any. Dragging that
 /// edge changes how long the picture shows.
 pub fn image_edge_at(model: &Model, view: &ViewState, x: f64, y: f64) -> Option<u64> {
     if lane_at(y) != Some(Lane::Video) || x < view.scroll_x + LABEL_W {
@@ -207,7 +207,7 @@ pub fn image_edge_at(model: &Model, view: &ViewState, x: f64, y: f64) -> Option<
     model
         .clips()
         .iter()
-        .filter(|c| c.lane == Lane::Video && model.sources[c.source].image)
+        .filter(|c| c.lane == Lane::Video && model.is_still(c))
         .find(|c| (view.x_of(c.end()) - x).abs() <= EDGE_GRAB)
         .map(|c| c.id)
 }
@@ -519,7 +519,7 @@ fn draw_clip(
         Some((id, len)) if id == clip.id => len,
         _ => clip.duration,
     };
-    let image = model.sources[clip.source].image;
+    let image = model.is_still(clip);
     let start = match &v.moving {
         Some((ids, delta)) if ids.contains(&clip.id) => (clip.start as i64 + delta).max(0) as Ns,
         _ => clip.start,
@@ -642,7 +642,12 @@ fn draw_clip(
         }
     }
     if image {
-        name.push_str(&format!("  ({})", format_time(duration)));
+        let what = if clip.freeze.is_some() {
+            "freeze frame, "
+        } else {
+            ""
+        };
+        name.push_str(&format!("  ({what}{})", format_time(duration)));
     }
     rgb(cr, 0xffffff, 0.95);
     cr.set_font_size(11.0);

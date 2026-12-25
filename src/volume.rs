@@ -119,6 +119,7 @@ mod tests {
             look: None,
             under_speech: None,
             crop: None,
+            freeze: None,
         }
     }
 
