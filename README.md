@@ -58,6 +58,9 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Zoom and crop: drag a frame around the part of the picture that should fill the screen | Menu ▸ Zoom and crop… | Z |
 | Cover part of the picture with a coloured box (drag to move, drag the corner to resize; as many as you like) | Menu ▸ Add cover box | B |
 | Make a box follow something that moves: move the red line on and drag the box again (it glides in between); hide/show it from the red line | drag; Menu ▸ Hide/Show box from here | |
+| Cover something that moves: draw a box around it and the box follows it, also when it changes size or leaves and comes back | Menu ▸ Cover and follow… | C |
+| If the box slips off: drag it back over the thing, then let it follow again from the red line | Menu ▸ Follow from here | Shift+C |
+| Make the selected box a circle or oval, or a normal box again | Menu ▸ Round box / normal box | |
 | How-tos for every feature | Help | F1 |
 | Check for a newer VidCut and install it | Settings ▸ Check for updates… | |
 | Clear selection and marks | | Esc |
@@ -84,7 +87,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.17.0_amd64.deb
+    sudo apt install ./vidcut_0.18.0_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 
@@ -129,7 +132,7 @@ VidCut is in **alpha**. That means:
 - The features listed above work, but only a few people (mostly the author)
   have used it, so there are probably bugs no one has found yet.
 - New features are added often, and things may still change.
-- Version numbers start with **0** (for example 0.17.0) until VidCut reaches
+- Version numbers start with **0** (for example 0.18.0) until VidCut reaches
   1.0. Before 1.0, an update may change how things work.
 
 Goals before 1.0:

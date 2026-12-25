@@ -46,6 +46,8 @@ pub struct ViewState {
     /// Cover box selected on the picture, and one being dragged.
     pub box_sel: Option<u64>,
     pub box_drag: Option<crate::window::BoxDrag>,
+    /// A box being drawn around something to follow.
+    pub box_draw: Option<crate::window::BoxDraw>,
     /// Title selected, and one being dragged on the picture.
     pub title_sel: Option<u64>,
     pub title_drag: Option<crate::window::TitleDrag>,
@@ -76,6 +78,7 @@ impl Default for ViewState {
             volume_ref: None,
             box_sel: None,
             box_drag: None,
+            box_draw: None,
             title_sel: None,
             title_drag: None,
             title_moving: None,

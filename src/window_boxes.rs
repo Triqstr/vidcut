@@ -5,7 +5,7 @@ use gtk::gdk;
 use gtk::prelude::*;
 
 use super::VidCutWindow;
-use crate::model::{CoverBox, Rect};
+use crate::model::{CoverBox, Rect, SECOND};
 
 /// How close (in screen pixels) to a box's bottom-right corner counts as
 /// grabbing the corner.
@@ -25,7 +25,22 @@ struct Seen {
     id: u64,
     rect: Rect,
     color: u32,
+    round: bool,
     visible: bool,
+}
+
+/// The outline of a box: a rectangle or an oval.
+fn outline(cr: &gtk::cairo::Context, round: bool, x: f64, y: f64, w: f64, h: f64) {
+    if !round {
+        cr.rectangle(x, y, w, h);
+        return;
+    }
+    cr.save().ok();
+    cr.translate(x + w / 2.0, y + h / 2.0);
+    cr.scale((w / 2.0).max(0.1), (h / 2.0).max(0.1));
+    cr.new_path();
+    cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+    cr.restore().ok();
 }
 
 impl VidCutWindow {
@@ -36,6 +51,7 @@ impl VidCutWindow {
             if let Some(this) = Self::from_weak(&w) {
                 this.draw_boxes(cr, width as f64, height as f64);
                 this.draw_titles(cr, width as f64, height as f64);
+                this.draw_new_box(cr, width as f64, height as f64);
             }
         });
 
@@ -45,7 +61,9 @@ impl VidCutWindow {
             let Some(this) = Self::from_weak(&w) else {
                 return;
             };
-            if this.title_drag_begin(x, y) {
+            if this.draw_begin(x, y) {
+                // Drawing a box around something to follow.
+            } else if this.title_drag_begin(x, y) {
                 this.update_actions();
                 this.inner.area.queue_draw();
                 this.inner.box_area.queue_draw();
@@ -57,6 +75,7 @@ impl VidCutWindow {
         let w = self.weak();
         drag.connect_drag_update(move |_, dx, dy| {
             if let Some(this) = Self::from_weak(&w)
+                && !this.draw_update(dx, dy)
                 && !this.title_drag_update(dx, dy)
             {
                 this.box_drag_update(dx, dy);
@@ -65,6 +84,7 @@ impl VidCutWindow {
         let w = self.weak();
         drag.connect_drag_end(move |_, _, _| {
             if let Some(this) = Self::from_weak(&w)
+                && !this.draw_end()
                 && !this.title_drag_end()
             {
                 this.box_drag_end();
@@ -92,6 +112,10 @@ impl VidCutWindow {
             let Some(this) = Self::from_weak(&w) else {
                 return;
             };
+            if this.drawing_box() {
+                this.inner.box_area.set_cursor_from_name(Some("crosshair"));
+                return;
+            }
             if let Some((_, corner)) = this.title_at(x, y) {
                 let name = if corner { "nwse-resize" } else { "grab" };
                 this.inner.box_area.set_cursor_from_name(Some(name));
@@ -136,6 +160,7 @@ impl VidCutWindow {
                     _ => b.rect_at(t),
                 },
                 color: b.color,
+                round: b.round,
                 visible: b.visible_at(t),
             })
             .collect()
@@ -160,7 +185,7 @@ impl VidCutWindow {
                     cr.set_source_rgba(1.0, 1.0, 1.0, if is_sel { 0.9 } else { 0.45 });
                     cr.set_line_width(1.0);
                     cr.set_dash(&[2.0, 4.0], 0.0);
-                    cr.rectangle(x + 0.5, y + 0.5, bw - 1.0, bh - 1.0);
+                    outline(cr, b.round, x + 0.5, y + 0.5, bw - 1.0, bh - 1.0);
                     cr.stroke().ok();
                     cr.set_dash(&[], 0.0);
                 }
@@ -177,7 +202,7 @@ impl VidCutWindow {
                     ((c >> 8) & 0xff) as f64 / 255.0,
                     (c & 0xff) as f64 / 255.0,
                 );
-                cr.rectangle(x, y, bw, bh);
+                outline(cr, b.round, x, y, bw, bh);
                 cr.fill().ok();
             }
             if !b.visible {
@@ -188,7 +213,7 @@ impl VidCutWindow {
                 cr.set_source_rgb(shade, shade, shade);
                 cr.set_line_width(if is_sel { width + 1.0 } else { width });
                 cr.set_dash(if dash { &[4.0, 3.0][..] } else { &[][..] }, 0.0);
-                cr.rectangle(x + 0.5, y + 0.5, bw - 1.0, bh - 1.0);
+                outline(cr, b.round, x + 0.5, y + 0.5, bw - 1.0, bh - 1.0);
                 cr.stroke().ok();
             }
             cr.set_dash(&[], 0.0);
@@ -303,8 +328,20 @@ impl VidCutWindow {
             .cover_box(id)
             .is_some_and(|b| b.rect_at(t) != rect);
         if moved {
+            let follows = self
+                .inner
+                .model
+                .borrow()
+                .cover_box(id)
+                .is_some_and(|b| b.keys.iter().any(|k| k.t.abs_diff(t) < SECOND / 4));
             self.run_edit(
-                "Box placed here. For something that moves: move the red line on and drag the box again.",
+                if follows {
+                    "Box placed here, for this moment only. To follow the thing again from here, \
+                     choose Menu ▸ Follow from here (Shift+C)."
+                } else {
+                    "Box placed here. For something that moves: move the red line on and drag the \
+                     box again, or choose Menu ▸ Follow from here (Shift+C)."
+                },
                 |m, _| m.change_box(id, |b| b.place_at(t, rect)),
             );
         }
@@ -329,6 +366,7 @@ impl VidCutWindow {
             w: 0.3,
             h: 0.3,
             color: 0x000000,
+            round: false,
             start,
             end,
             keys: Vec::new(),
@@ -431,6 +469,23 @@ impl VidCutWindow {
                 this.inner.box_area.queue_draw();
             },
         );
+    }
+
+    /// Makes the selected box round, or square again.
+    pub(super) fn box_round(&self) {
+        let Some(b) = self.selected_box() else {
+            self.set_status("Click a box on the picture to select it first.");
+            return;
+        };
+        let round = !b.round;
+        let done = if round {
+            "The box is round now. Its corners show again, so check that it still covers everything. \
+             Choose the menu item again for a normal box."
+        } else {
+            "The box is a normal box again."
+        };
+        self.run_edit(done, |m, _| m.change_box(b.id, |b| b.round = round));
+        self.inner.box_area.queue_draw();
     }
 
     /// Switches the selected box off (or on) from the red line onwards.

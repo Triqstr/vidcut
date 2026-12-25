@@ -336,6 +336,9 @@ A photo or video with another shape than your finished video has black bars. Dra
         title: "Cover boxes",
         actions: &[
             "add-box",
+            "cover-follow",
+            "box-follow",
+            "box-round",
             "box-colour",
             "box-time",
             "delete-box",
@@ -354,7 +357,21 @@ A photo or video with another shape than your finished video has black bars. Dra
 • Drag its bottom-right corner (the small white square) to make it any size.
 • Click a box to select it; it gets a solid outline.
 
-<b>Follow something that moves</b>
+<b>Cover something that moves, by itself</b>
+1. Put the red line where the thing first appears.
+2. Choose <b>Menu ▸ Cover and follow…</b> (or press C).
+3. Drag a box around the thing, a little bigger than the thing itself. VidCut goes through the video and the box follows it, also when it gets bigger or smaller.
+4. Play it to check, all the way through, before you share the video.
+
+• The box hides when the thing leaves the picture, and comes back with it.
+• When VidCut can't see the thing (something is in front of it, or it turned around), the box waits at the last place. VidCut tells you where that happened and puts the red line there.
+• If the box slips off, stop there, drag it back over the thing and choose <b>Menu ▸ Follow from here</b> (Shift+C). Everything before that stays as it was.
+• To follow it only for a while, mark that part with I and O first, with the red line inside it.
+• It works best with things that keep their look, such as text, signs and logos. A plain area with no edges or details can't be followed. In a list with names that are nearly the same, check extra carefully.
+• Do your cutting, speed changes and zooming first. The box doesn't move along when you change those later.
+
+<b>Move it by hand</b>
+This is for when following by itself doesn't work.
 1. Put the red line where the thing first appears and drag the box over it.
 2. Move the red line on to where the thing has moved (play, or use the arrow keys or comma/period).
 3. Drag the box over it again. VidCut remembers where the box was at each moment and glides it smoothly in between.
@@ -368,6 +385,7 @@ Play it back to check, and drag again wherever it slips.
 
 <b>Change it</b>
 • <b>Menu ▸ Box colour…</b> picks its colour.
+• <b>Menu ▸ Round box / normal box</b> makes it a circle or an oval. Make it a bit bigger then: the corners show.
 • <b>Menu ▸ Show box during marked range</b> changes when it shows: mark the part with I and O first (with nothing marked, it shows for the whole video).
 • Press Delete (or <b>Menu ▸ Delete box</b>) to remove the selected box.
 

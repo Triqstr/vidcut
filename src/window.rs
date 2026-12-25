@@ -28,10 +28,13 @@ mod full_screen;
 mod speech_window;
 #[path = "window_titles.rs"]
 mod title_window;
+#[path = "window_track.rs"]
+mod track_window;
 #[path = "window_update.rs"]
 mod update;
 pub(crate) use boxes::BoxDrag;
 pub(crate) use title_window::TitleDrag;
+pub(crate) use track_window::BoxDraw;
 
 const CSS: &str = "
 .preview { background-color: black; }
@@ -111,6 +114,8 @@ struct Inner {
     autosave_count: Cell<u64>,
     /// The export in progress, with its progress window.
     export: RefCell<Option<files::Exporting>>,
+    /// A box that is looking where to go, with its progress window.
+    tracking: RefCell<Option<track_window::Tracking>>,
 }
 
 /// Every action: name, shortcuts, what it does.
@@ -170,6 +175,9 @@ pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("forward-small", &["<Shift>Right"], |w| w.step(0.04)),
     ("clear", &["Escape"], |w| w.clear_selection()),
     ("add-box", &["b"], |w| w.add_box()),
+    ("cover-follow", &["c"], |w| w.cover_and_follow()),
+    ("box-follow", &["<Shift>c"], |w| w.follow_from_here()),
+    ("box-round", &[], |w| w.box_round()),
     ("box-colour", &[], |w| w.box_colour()),
     ("box-time", &[], |w| w.box_time()),
     ("delete-box", &[], |w| w.delete_box()),
@@ -446,6 +454,7 @@ impl VidCutWindow {
                 closing: Cell::new(false),
                 autosave_count: Cell::new(0),
                 export: RefCell::new(None),
+                tracking: RefCell::new(None),
             }),
         };
         this.connect_actions();
@@ -1562,6 +1571,10 @@ impl VidCutWindow {
     }
 
     fn clear_selection(&self) {
+        if self.stop_drawing_box() {
+            self.set_status(HINT);
+            return;
+        }
         {
             let mut view = self.inner.view.borrow_mut();
             view.selection.clear();
@@ -1698,6 +1711,9 @@ impl VidCutWindow {
         enable("ungroup-clips", model.in_group(&view.selection));
         let box_sel = view.box_sel.is_some_and(|id| model.cover_box(id).is_some());
         enable("add-box", has);
+        enable("cover-follow", has);
+        enable("box-follow", box_sel);
+        enable("box-round", box_sel);
         enable("box-colour", box_sel);
         enable("box-time", box_sel);
         enable("delete-box", box_sel);
@@ -2165,7 +2181,10 @@ fn menu_button() -> gtk::MenuButton {
     menu.append_section(Some("Sound"), &sound);
     let boxes = gio::Menu::new();
     boxes.append_item(&item("Add cover box", "vc.add-box", "b"));
+    boxes.append_item(&item("Cover and follow…", "vc.cover-follow", "c"));
+    boxes.append_item(&item("Follow from here", "vc.box-follow", "<Shift>c"));
     boxes.append(Some("Box colour…"), Some("vc.box-colour"));
+    boxes.append(Some("Round box / normal box"), Some("vc.box-round"));
     boxes.append(Some("Show box during marked range"), Some("vc.box-time"));
     boxes.append(Some("Hide box from here"), Some("vc.box-hide"));
     boxes.append(Some("Show box from here"), Some("vc.box-show"));

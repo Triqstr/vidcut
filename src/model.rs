@@ -224,6 +224,9 @@ pub struct CoverBox {
     pub h: f64,
     /// 0xRRGGBB.
     pub color: u32,
+    /// Round: a circle or oval that fills the box.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub round: bool,
     /// When it shows; `end: None` means to the end of the video.
     pub start: Ns,
     pub end: Option<Ns>,
@@ -384,6 +387,18 @@ impl CoverBox {
         self.keys.sort_by_key(|k| k.t);
     }
 
+    /// Follows `keys` from the first of them on. Points it had after that are
+    /// forgotten, except those after `until`.
+    pub fn follow(&mut self, keys: Vec<BoxKey>, until: Option<Ns>) {
+        let Some(from) = keys.first().map(|k| k.t) else {
+            return;
+        };
+        self.keys
+            .retain(|k| k.t + KEY_SNAP <= from || until.is_some_and(|u| k.t > u));
+        self.keys.extend(keys);
+        self.keys.sort_by_key(|k| k.t);
+    }
+
     /// Forgets the movement: the box stays where it is at `t`, always shown.
     pub fn stop_moving(&mut self, t: Ns) {
         let r = self.rect_at(t);
@@ -509,6 +524,26 @@ impl Model {
 
     pub fn clips(&self) -> &[Clip] {
         &self.state.clips
+    }
+
+    /// A copy with only the plain pictures: no sound, boxes, titles, fades or
+    /// colour changes. For looking at what is in the video.
+    pub fn only_pictures(&self) -> Model {
+        let mut state = State::default();
+        for c in self.clips().iter().filter(|c| c.lane == Lane::Video) {
+            state.clips.push(Clip {
+                linked: false,
+                enter: None,
+                leave: None,
+                look: None,
+                ..c.clone()
+            });
+        }
+        Model {
+            sources: self.sources.clone(),
+            state,
+            ..Model::default()
+        }
     }
 
     pub fn clip(&self, id: u64) -> Option<&Clip> {
@@ -1964,6 +1999,7 @@ mod tests {
             w: 0.3,
             h: 0.001,
             color: 0x112233,
+            round: false,
             start: 2 * S,
             end: None,
             keys: Vec::new(),
@@ -2003,6 +2039,7 @@ mod tests {
             w: 0.2,
             h: 0.2,
             color: 0,
+            round: false,
             start: 0,
             end: None,
             keys: Vec::new(),

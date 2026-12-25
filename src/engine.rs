@@ -3,14 +3,19 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ges::prelude::*;
 
 use crate::crop::Shapes;
 use crate::effects::{Frame, Painter, Transition};
-use crate::model::{Clip, CoverBox, IMAGE_SOURCE_LEN, Lane, Model, Ns, Rect, Source, VideoFormat};
+use crate::model::{
+    BoxKey, Clip, CoverBox, IMAGE_SOURCE_LEN, Lane, Model, Ns, Rect, SECOND, Source, VideoFormat,
+};
 use crate::speech::{self, Gains};
 use crate::titles::{self, Title};
+use crate::track::{Lost, Picture, Tracker};
 use crate::volume::{BLOCKS_PER_SECOND, Waveform};
 
 pub struct Engine {
@@ -323,6 +328,9 @@ impl Engine {
                 clip.set_child_property(name, value.to_value())
                     .map_err(|e| format!("Cannot place a box: {e}"))?;
             }
+            if b.round {
+                round_off(&clip, b.color)?;
+            }
             if !b.keys.is_empty() {
                 animate_box(&clip, b, end, fw, fh)?;
             }
@@ -490,7 +498,7 @@ impl Engine {
                 // section from the middle of a file froze, then jumped
                 // ahead. "single-segment" makes everything start at 0.
                 picture.push(format!(
-                    "identity single-segment=true ! videorate rate={}",
+                    "identity name=whole single-segment=true ! videorate name=rate rate={}",
                     clip.speed
                 ));
             }
@@ -499,6 +507,9 @@ impl Engine {
                 ges_clip
                     .add(&effect)
                     .map_err(|e| format!("Cannot add an effect to {}: {e}", source.file_name()))?;
+                if sped {
+                    hold_last_picture(&effect, clip.speed)?;
+                }
                 if let Some((frame, format)) = crop {
                     crop_picture(&effect, &ges_clip, frame, format)?;
                 }
@@ -737,6 +748,238 @@ impl Drop for Export {
     }
 }
 
+/// Where a cover box has to go to follow something.
+#[derive(Debug)]
+pub struct Followed {
+    pub keys: Vec<BoxKey>,
+    pub lost: Option<Lost>,
+    /// Stopped early, at this moment.
+    pub stopped: Option<Ns>,
+}
+
+/// Following something through the edit, in the background.
+pub struct Following {
+    pipeline: ges::Pipeline,
+    _engine: Engine,
+    shared: Arc<FollowShared>,
+    from: Ns,
+    until: Ns,
+}
+
+#[derive(Default)]
+struct FollowShared {
+    stop: AtomicBool,
+    /// The last moment looked at.
+    at: AtomicU64,
+    result: Mutex<Option<Result<Followed, String>>>,
+}
+
+impl Following {
+    /// Follows what is in `rect` at the moment `from`, up to `until`.
+    pub fn start(model: &Model, rect: Rect, from: Ns, until: Ns) -> Result<Following, String> {
+        // Boxes and titles would be in the way.
+        let model = model.only_pictures();
+        let mut engine = Engine::new();
+        engine.sync(&model)?;
+        let format = engine.format().ok_or("There is no picture to follow.")?;
+        // From the beginning of the frame, so that the frames looked at are
+        // the ones that will be shown.
+        let frame = |t: Ns| t as u128 * format.fps_n.max(1) as u128 / format.fps_d.max(1) as u128;
+        let n = frame(from + 1000) / SECOND as u128;
+        let from = (n * SECOND as u128 * format.fps_d.max(1) as u128)
+            .div_ceil(format.fps_n.max(1) as u128) as Ns;
+        let until = until.min(model.duration());
+        if from >= until {
+            return Err("There is no video after this moment.".into());
+        }
+
+        // A smaller picture is faster to search, but a small thing needs its
+        // detail.
+        let (w, h) = even_size(format);
+        let (w, h) = (w as f64, h as f64);
+        let thin = (rect.w * w).min(rect.h * h).max(1.0);
+        let scale = (24.0 / thin).max(640.0 / w).min(1920.0 / w).min(1.0);
+        let size = |v: f64| ((v * scale / 4.0).round() as i32 * 4).max(16);
+        let bin = gst::parse::bin_from_description(
+            &format!(
+                "videoconvertscale ! video/x-raw,format=GRAY8,width={},height={},\
+                 pixel-aspect-ratio=1/1 ! appsink name=sink sync=false max-buffers=4",
+                size(w),
+                size(h)
+            ),
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+        let sink = bin
+            .by_name("sink")
+            .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+            .ok_or("Cannot read the video.")?;
+        let pipeline = ges::Pipeline::new();
+        pipeline
+            .set_timeline(engine.timeline())
+            .map_err(|e| e.to_string())?;
+        pipeline.set_property("video-sink", &bin);
+        // The timeline always has sound, here only silence: thrown away.
+        let silence = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .map_err(|e| e.to_string())?;
+        pipeline.set_property("audio-sink", &silence);
+        pipeline
+            .set_state(gst::State::Paused)
+            .map_err(|_| "Cannot read the video.".to_string())?;
+
+        let shared = Arc::new(FollowShared::default());
+        shared.at.store(from, Ordering::Relaxed);
+        let (s, p) = (shared.clone(), pipeline.clone().upcast::<gst::Pipeline>());
+        std::thread::spawn(move || {
+            let result = follow(&p, &sink, &s, rect, from, until);
+            *s.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        });
+        Ok(Following {
+            pipeline,
+            _engine: engine,
+            shared,
+            from,
+            until,
+        })
+    }
+
+    /// How far along it is, from 0 to 1.
+    pub fn progress(&self) -> f64 {
+        let at = self.shared.at.load(Ordering::Relaxed);
+        (at.saturating_sub(self.from) as f64 / (self.until - self.from) as f64).clamp(0.0, 1.0)
+    }
+
+    /// Stops early. The result is then what was found so far.
+    pub fn stop(&self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// What was found, once it is done.
+    pub fn result(&self) -> Option<Result<Followed, String>> {
+        self.shared
+            .result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+/// The work of `Following`, on its own thread.
+fn follow(
+    pipeline: &gst::Pipeline,
+    sink: &gst_app::AppSink,
+    shared: &FollowShared,
+    rect: Rect,
+    from: Ns,
+    until: Ns,
+) -> Result<Followed, String> {
+    let fail = "Cannot read the video.";
+    let bus = pipeline.bus().ok_or(fail)?;
+    let stopped = || shared.stop.load(Ordering::Relaxed);
+    // Ready first: a seek before that can be ignored.
+    let mut waited = 0;
+    loop {
+        let (result, state, _) = pipeline.state(gst::ClockTime::from_mseconds(200));
+        waited += 1;
+        // ("Async" means that it is still busy.)
+        if result == Ok(gst::StateChangeSuccess::Success) && state == gst::State::Paused {
+            break;
+        }
+        if result.is_err() || waited > 150 || stopped() {
+            return Err(fail.into());
+        }
+    }
+    let go_to = |t: Ns| {
+        pipeline.seek(
+            1.0,
+            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+            gst::SeekType::Set,
+            gst::ClockTime::from_nseconds(t),
+            gst::SeekType::Set,
+            gst::ClockTime::from_nseconds(until),
+        )
+    };
+    go_to(from).map_err(|_| fail)?;
+    pipeline.set_state(gst::State::Playing).map_err(|_| fail)?;
+
+    let mut tracker: Option<Tracker> = None;
+    let mut waited = 0;
+    // The first moment not looked at yet.
+    let mut next = from;
+    while !stopped() {
+        let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(200)) else {
+            if sink.is_eos() {
+                break;
+            }
+            if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
+                && let gst::MessageView::Error(e) = msg.view()
+            {
+                return Err(e.error().to_string());
+            }
+            waited += 1;
+            if waited % 25 == 0 {
+                // Nothing for 5 seconds. On a very busy computer the preview
+                // sometimes gets stuck after a seek: seek again.
+                if waited > 100 {
+                    return Err(fail.into());
+                }
+                let _ = go_to(next);
+            }
+            continue;
+        };
+        waited = 0;
+        let (Some(t), Some(picture)) = (
+            sample.buffer().and_then(|b| b.pts()).map(|t| t.nseconds()),
+            grey_picture(&sample),
+        ) else {
+            continue;
+        };
+        if t + 1000 < next {
+            continue; // the seek went to an earlier picture
+        }
+        if t >= until {
+            break;
+        }
+        next = t + 1_000_000;
+        shared.at.store(t, Ordering::Relaxed);
+        match &mut tracker {
+            None => tracker = Some(Tracker::new(&picture, rect, t)?),
+            Some(tracker) => tracker.next(&picture, t),
+        }
+    }
+    let tracker = tracker.ok_or(fail)?;
+    Ok(Followed {
+        keys: tracker.keys(),
+        lost: tracker.lost(),
+        stopped: stopped().then_some(shared.at.load(Ordering::Relaxed)),
+    })
+}
+
+fn grey_picture(sample: &gst::Sample) -> Option<Picture> {
+    let info = gst_video::VideoInfo::from_caps(sample.caps()?).ok()?;
+    let (width, height) = (info.width() as usize, info.height() as usize);
+    let stride = info.stride()[0] as usize;
+    let map = sample.buffer()?.map_readable().ok()?;
+    let mut data = Vec::with_capacity(width * height);
+    for row in map.chunks(stride).take(height) {
+        data.extend_from_slice(row.get(..width)?);
+    }
+    (data.len() == width * height).then_some(Picture {
+        width,
+        height,
+        data,
+    })
+}
+
 /// Reads a file's sound: peaks and loudness, `BLOCKS_PER_SECOND` blocks a second.
 /// Slow for long files: run it off the main thread.
 /// Set while the preview plays. Reading waveforms then waits, so it doesn't
@@ -849,6 +1092,70 @@ pub fn waveform(uri: &str) -> Result<Waveform, String> {
             .push(((power / count as f64).sqrt() as f32).min(1.0));
     }
     Ok(wave)
+}
+
+/// A slowed-down clip shows each picture for several frames, but videorate
+/// makes only one or a few of the last picture. Under a box or a title, the
+/// missing frames were black. Adds them.
+fn hold_last_picture(effect: &ges::Effect, speed: f64) -> Result<(), String> {
+    let bin = effect
+        .element()
+        .and_then(|e| e.downcast::<gst::Bin>().ok())
+        .ok_or("Cannot change the speed")?;
+    let pad = |name: &str, pad: &str| {
+        bin.by_name(name)
+            .and_then(|e| e.static_pad(pad))
+            .ok_or("Cannot change the speed")
+    };
+    // How long the pictures that come out should last.
+    let length = Arc::new(AtomicU64::new(0));
+    let l = length.clone();
+    pad("whole", "sink")?.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let Some(gst::EventView::Segment(s)) = info.event().map(|e| e.view())
+            && let Some(s) = s.segment().downcast_ref::<gst::ClockTime>()
+        {
+            let len = s.stop().zip(s.start()).map(|(b, a)| b.saturating_sub(a));
+            let len = len.map_or(0, |l| l.nseconds()) as f64 / speed;
+            l.store(len as u64, Ordering::Relaxed);
+        }
+        gst::PadProbeReturn::Ok
+    });
+    let last: Mutex<Option<gst::Buffer>> = Mutex::new(None);
+    pad("rate", "src")?.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+        move |pad, info| {
+            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(buffer) = info.buffer() {
+                *last = Some(buffer.clone());
+                return gst::PadProbeReturn::Ok;
+            }
+            match info.event().map(|e| e.type_()) {
+                Some(gst::EventType::Eos) => {}
+                Some(gst::EventType::FlushStop | gst::EventType::Segment) => {
+                    *last = None;
+                    return gst::PadProbeReturn::Ok;
+                }
+                _ => return gst::PadProbeReturn::Ok,
+            }
+            let end = gst::ClockTime::from_nseconds(length.load(Ordering::Relaxed));
+            if let Some(mut buffer) = last.take()
+                && let (Some(mut t), Some(frame)) = (buffer.pts(), buffer.duration())
+                && frame > gst::ClockTime::ZERO
+                && let Some(peer) = pad.peer()
+            {
+                // Not for less than half a frame.
+                while t + frame + frame / 2 < end {
+                    t += frame;
+                    buffer.make_mut().set_pts(t);
+                    if peer.chain(buffer.clone()).is_err() {
+                        break;
+                    }
+                }
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
+    Ok(())
 }
 
 /// The element that cuts off what `crop_picture` doesn't want.
@@ -1156,6 +1463,46 @@ fn place_title(
     Ok(clip)
 }
 
+/// Turns a box into the oval that fills it.
+fn round_off(clip: &ges::Clip, color: u32) -> Result<(), String> {
+    // The oval is painted this big, then the mixer stretches it over the box.
+    const SIZE: usize = 512;
+    let effect = ges::Effect::new(&format!(
+        "videoconvertscale method=nearest-neighbour add-borders=false ! \
+         video/x-raw,format=BGRA,width={SIZE},height={SIZE},pixel-aspect-ratio=1/1 ! \
+         identity name=oval"
+    ))
+    .map_err(|e| format!("Cannot draw a round box: {e}"))?;
+    clip.add(&effect)
+        .map_err(|e| format!("Cannot draw a round box: {e}"))?;
+    let pad = effect
+        .element()
+        .and_then(|e| e.downcast::<gst::Bin>().ok())
+        .and_then(|b| b.by_name("oval"))
+        .and_then(|i| i.static_pad("src"))
+        .ok_or("Cannot draw a round box")?;
+    let [_, r, g, b] = color.to_be_bytes();
+    let half = SIZE as f64 / 2.0;
+    let mut oval = Vec::with_capacity(SIZE * SIZE * 4);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let from_middle = (x as f64 + 0.5 - half).hypot(y as f64 + 0.5 - half);
+            let inside = (half - from_middle).clamp(0.0, 1.0);
+            oval.extend([b, g, r, (inside * 255.0) as u8]);
+        }
+    }
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(buffer) = info.buffer_mut()
+            && let Ok(mut map) = buffer.make_mut().map_writable()
+            && map.len() == oval.len()
+        {
+            map.copy_from_slice(&oval);
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(())
+}
+
 /// Makes a moving box glide: its place, size and on/off follow the box's
 /// points, using GStreamer control sources on the box's picture.
 fn animate_box(clip: &ges::Clip, b: &CoverBox, end: Ns, fw: f64, fh: f64) -> Result<(), String> {
@@ -1163,6 +1510,8 @@ fn animate_box(clip: &ges::Clip, b: &CoverBox, end: Ns, fw: f64, fh: f64) -> Res
     let source = clip
         .children(false)
         .into_iter()
+        // (A round box also has an effect.)
+        .filter(|c| c.is::<ges::Source>())
         .find_map(|c| c.downcast::<ges::TrackElement>().ok())
         .ok_or("Cannot move a box")?;
     // Moments to pin down: the box's start and end, and every point inside.
@@ -1206,7 +1555,6 @@ fn animate_box(clip: &ges::Clip, b: &CoverBox, end: Ns, fw: f64, fh: f64) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::SECOND;
     use std::path::PathBuf;
 
     /// GES must not be used by two tests at once, so each test holds this lock.
@@ -1634,6 +1982,7 @@ mod tests {
             w: 0.5,
             h: 1.0,
             color: 0xffffff,
+            round: false,
             start: SECOND,
             end: None,
             keys: Vec::new(),
@@ -1643,6 +1992,7 @@ mod tests {
             w: 0.25,
             h: 0.5,
             color: 0x000000,
+            round: false,
             start: 0,
             ..white
         })
@@ -1689,6 +2039,7 @@ mod tests {
             w: 0.5,
             h: 1.0,
             color: 0xffffff,
+            round: false,
             start: 0,
             end: None,
             keys: Vec::new(),
@@ -1738,6 +2089,149 @@ mod tests {
         assert_eq!(f[110], 110);
     }
 
+    /// Follows `rect` from `from` to the end.
+    fn follow_all(m: &Model, rect: Rect, from: Ns) -> Followed {
+        let f = Following::start(m, rect, from, m.duration()).unwrap();
+        for _ in 0..600 {
+            if let Some(result) = f.result() {
+                return result.unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("following took too long");
+    }
+
+    /// tests/media/moving.mp4 (320 x 180, 4 s): a 40 x 24 pattern swings
+    /// about on a grey background, slides partly out on the right, and jumps to
+    /// another place at frame 95.
+    #[test]
+    fn a_box_follows_and_hides_a_moving_thing() {
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("moving.mp4")).unwrap());
+        m.append(v).unwrap();
+        // Also through a cut and a speed change, and not from the start.
+        m.delete_range(SECOND / 2, SECOND).unwrap();
+        m.set_speed_range(SECOND, 3 * SECOND / 2, 0.5).unwrap();
+        // A box in the way must not be seen by the tracker.
+        let still = CoverBox {
+            id: 0,
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            color: 0,
+            round: false,
+            start: 0,
+            end: None,
+            keys: Vec::new(),
+        };
+        let blind = m.add_box(still.clone()).unwrap();
+        // At frame 6 the pattern is at (193, 108).
+        let from = 6 * SECOND / 30;
+        let rect = Rect {
+            x: 190.0 / 320.0,
+            y: 105.0 / 180.0,
+            w: 46.0 / 320.0,
+            h: 30.0 / 180.0,
+        };
+        let found = follow_all(&m, rect, from + 5_000_000);
+        assert_eq!(found.lost, None);
+        m.delete_box(blind).unwrap();
+        // Everything that isn't background is dark or bright.
+        let bright_or_dark = |buf: &[u8], stride: usize, w: usize, h: usize| {
+            (0..h)
+                .flat_map(|y| &buf[y * stride..][..w])
+                .filter(|&&v| !(85..=170).contains(&v))
+                .count()
+        };
+        let look = |m: &Model, tag| export_and_look(m, tag, bright_or_dark);
+        let bare = look(&m, "bare");
+        eprintln!("BARE {bare:?}");
+        assert!(bare.iter().all(|&n| n > 100), "{bare:?}");
+        let mut b = CoverBox {
+            color: 0x808080,
+            start: from,
+            ..still
+        };
+        b.follow(found.keys, None);
+        m.add_box(b).unwrap();
+        let covered = look(&m, "followed");
+        assert!(covered.len() > 100);
+        assert!(covered[..6].iter().all(|&n| n > 100), "not covered yet");
+        assert!(covered[6..].iter().all(|&n| n == 0), "{covered:?}");
+    }
+
+    /// The last frames of a slowed-down piece used to be black under a box.
+    #[test]
+    fn slow_pieces_show_to_their_end_under_a_box() {
+        let _ges = init();
+        for speed in [0.25, 0.8] {
+            let mut e = Engine::new();
+            let mut m = Model::new();
+            let v = m.add_source(e.probe(&media("moving.mp4")).unwrap());
+            m.append(v).unwrap();
+            m.set_speed_range(SECOND, 2 * SECOND, speed).unwrap();
+            m.add_box(CoverBox {
+                id: 0,
+                x: 0.0,
+                y: 0.0,
+                w: 0.1,
+                h: 0.1,
+                color: 0x808080,
+                round: false,
+                start: 0,
+                end: None,
+                keys: Vec::new(),
+            })
+            .unwrap();
+            let dark = export_and_look(&m, "slow", |buf, stride, w, h| {
+                let row = &buf[(h - 1) * stride..][..w]; // only background
+                row.iter().filter(|&&v| v < 85).count()
+            });
+            assert!(dark.iter().all(|&n| n == 0), "speed {speed}: {dark:?}");
+        }
+    }
+
+    #[test]
+    fn round_boxes_leave_the_corners_free() {
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("moving.mp4")).unwrap());
+        m.append(v).unwrap();
+        let mut b = CoverBox {
+            id: 0,
+            x: 0.25,
+            y: 0.0,
+            w: 0.5,
+            h: 1.0,
+            color: 0xffffff,
+            round: true,
+            start: 0,
+            end: None,
+            keys: Vec::new(),
+        };
+        // Round boxes can move too: off to the right after 2 seconds.
+        let r = b.base();
+        b.place_at(0, r);
+        b.place_at(2 * SECOND, r);
+        b.place_at(3 * SECOND, Rect { x: 0.5, ..r });
+        m.add_box(b).unwrap();
+        let seen = export_and_look(&m, "round", |buf, stride, _, _| {
+            let at = |x: usize, y: usize| buf[y * stride + x] > 200;
+            // Middle, top and left of the oval; then its box's corners.
+            (
+                [(160, 90), (160, 6), (86, 90)].map(|(x, y)| at(x, y)),
+                [(84, 4), (236, 4), (84, 176)].map(|(x, y)| at(x, y)),
+            )
+        });
+        assert_eq!(seen[2], ([true; 3], [false; 3]));
+        // Gone from the top and the left.
+        assert_eq!(seen[100].0[1..], [false; 2]);
+    }
+
     #[test]
     fn titles_are_drawn_over_the_video_at_the_right_time() {
         use crate::model::CoverBox;
@@ -1755,6 +2249,7 @@ mod tests {
             w: 1.0,
             h: 1.0,
             color: 0,
+            round: false,
             start: 0,
             end: None,
             keys: Vec::new(),

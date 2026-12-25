@@ -6,6 +6,7 @@ mod model;
 mod speech;
 mod timeline_view;
 mod titles;
+mod track;
 mod update;
 mod volume;
 mod window;
