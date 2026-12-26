@@ -166,6 +166,28 @@ impl Clip {
         }
     }
 
+    /// Changes how long the transition at one end takes, if it has one.
+    pub fn set_transition_len(&mut self, side: Side, len: Ns) -> bool {
+        match self.transition_mut(side) {
+            Some(t) => {
+                t.len = len.clamp(effects::MIN_LEN, effects::MAX_LEN);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The longest the transition at one end can be: it stops where the one
+    /// at the other end begins.
+    pub fn max_transition_len(&self, side: Side) -> Ns {
+        let (enter, leave) = self.transition_lens();
+        let other = match side {
+            Side::Start => leave,
+            Side::End => enter,
+        };
+        (self.duration - other).clamp(effects::MIN_LEN, effects::MAX_LEN)
+    }
+
     /// How long the transitions at the start and end really take: on a clip
     /// too short for both, they share it.
     pub fn transition_lens(&self) -> (Ns, Ns) {
@@ -1036,15 +1058,24 @@ impl Model {
             let mut found = false;
             for c in s.clips.iter_mut().filter(|c| ids.contains(&c.id)) {
                 for (side, len) in [(Side::Start, enter), (Side::End, leave)] {
-                    if let Some(t) = c.transition_mut(side) {
-                        t.len = len.clamp(effects::MIN_LEN, effects::MAX_LEN);
-                        found = true;
-                    }
+                    found |= c.set_transition_len(side, len);
                 }
             }
             found
                 .then_some(())
                 .ok_or("Give the clip a fade or transition first.".into())
+        })
+    }
+
+    /// Changes how long the transition at one end of one clip takes.
+    pub fn set_transition_len(&mut self, id: u64, side: Side, len: Ns) -> EditResult<()> {
+        self.edit(|s| {
+            s.clips
+                .iter_mut()
+                .find(|c| c.id == id)
+                .is_some_and(|c| c.set_transition_len(side, len))
+                .then_some(())
+                .ok_or("That fade is gone.".into())
         })
     }
 
@@ -2837,5 +2868,20 @@ mod tests {
         // Taking the freeze away puts the box back too.
         m.ripple_delete(&[f]).unwrap();
         check(&m, 0);
+    }
+
+    #[test]
+    fn one_fade_changes_length_on_its_own() {
+        let (mut m, id) = one_video(); // 10 s
+        assert!(m.set_transition_len(id, Side::Start, S).is_err());
+        m.set_transition(&[id], Side::Start, Some("fade")).unwrap();
+        m.set_transition(&[id], Side::End, Some("fade")).unwrap();
+        m.set_transition_len(id, Side::Start, 3 * S).unwrap();
+        let c = m.clip(id).unwrap();
+        assert_eq!(c.transition_lens(), (3 * S, S));
+        assert_eq!(c.max_transition_len(Side::Start), 9 * S);
+        assert_eq!(c.max_transition_len(Side::End), 7 * S);
+        m.undo();
+        assert_eq!(m.clip(id).unwrap().transition_lens(), (S, S));
     }
 }

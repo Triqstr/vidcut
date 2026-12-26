@@ -281,7 +281,7 @@ A title stays with the picture it was put on: when you move that clip, or cut so
 1. Click a clip to select it (Ctrl+click for more).
 2. Choose <b>Menu ▸ Fade in</b> (or press F). The clip starts black and silent and comes up.
 3. Choose <b>Menu ▸ Fade out</b> (or press Shift+F). It sinks to black and silence at its end.
-The two are separate: use either one, or both. A tick in the menu shows which ones the clip has; choose it again to take it away. A dark wedge at the end of the clip shows the fade.
+The two are separate: use either one, or both. A tick in the menu shows which ones the clip has; choose it again to take it away. On the clip you see a dark wedge with a yellow handle, and how long the fade takes, for example “Fade in 1.0 s”.
 
 A video with its sound still attached fades both. Music on the MP3 track, or sound you separated, can be faded on its own.
 
@@ -291,7 +291,10 @@ A video with its sound still attached fades both. Music on the MP3 track, or sou
 <b>Menu ▸ Start transition</b> and <b>End transition</b> list more ways to begin and end a video or picture: fade from or to white, wipe, curtains, circle, blinds and clock. The sound fades with them. <b>None</b> removes it.
 
 <b>How long it takes</b>
-A new transition takes 1 second. Select the clip and choose <b>Menu ▸ Transition length…</b> to change it.
+A new fade or transition takes 1 second. To change it:
+• Drag its yellow handle on the clip: into the clip makes it longer, towards the end of the clip makes it shorter.
+• Or double-click the handle and type the seconds. (<b>Menu ▸ Fade / transition length…</b> does the same for the selected clips.)
+The length on the clip changes as you drag. When a long video is zoomed out, short fades are drawn wider than they are so that you can see them, and the handle moves less than your mouse so that you can still set tenths of a second. Zoom in with + to see the fade at its true size.
 
 <b>Picture look</b>
 <b>Menu ▸ Picture look</b> changes the colours of the selected videos and pictures: black and white, sepia, old film, warm, cool and more. <b>Normal</b> puts them back.

@@ -583,6 +583,17 @@ impl VidCutWindow {
             let alt = state.contains(gdk::ModifierType::ALT_MASK);
             this.on_click(x, y, ctrl, alt);
             if n == 2
+                && tv::fade_at(&this.inner.model.borrow(), &this.inner.view.borrow(), x, y)
+                    .is_some()
+            {
+                let w = this.weak();
+                glib::idle_add_local_once(move || {
+                    if let Some(this) = Self::from_weak(&w) {
+                        this.choose_transition_length();
+                    }
+                });
+            }
+            if n == 2
                 && tv::title_at(&this.inner.model.borrow(), &this.inner.view.borrow(), x, y)
                     .is_some()
             {
@@ -597,7 +608,7 @@ impl VidCutWindow {
         });
         inner.area.add_controller(click);
 
-        // Dragging: on the ruler moves the red line, on a picture's right edge
+        // Dragging: on the ruler moves the red line, on a fade's handle or a picture's right edge
         // changes its length, on a clip moves it (and the other selected clips).
         let drag = gtk::GestureDrag::new();
         let w = self.weak();
@@ -610,6 +621,7 @@ impl VidCutWindow {
             let edge = tv::image_edge_at(&inner.model.borrow(), &inner.view.borrow(), x, y);
             let hit = tv::hit(&inner.model.borrow(), &inner.view.borrow(), x, y);
             let title = tv::title_at(&inner.model.borrow(), &inner.view.borrow(), x, y);
+            let fade = tv::fade_at(&inner.model.borrow(), &inner.view.borrow(), x, y);
             let mut view = inner.view.borrow_mut();
             if let Some((id, edge)) = title {
                 let len = inner.model.borrow().title(id).map_or(0, |t| t.duration);
@@ -618,6 +630,17 @@ impl VidCutWindow {
                 } else {
                     view.title_moving = Some((id, 0));
                 }
+            } else if let Some((id, side, true)) = fade {
+                let len = inner.model.borrow().clip(id).map_or(0, |c| {
+                    let (enter, leave) = c.transition_lens();
+                    if side == Side::Start { enter } else { leave }
+                });
+                view.fade_drag = Some(tv::FadeDrag {
+                    clip: id,
+                    side,
+                    from: len,
+                    now: len,
+                });
             } else if let Some(id) = edge {
                 let len = inner
                     .model
@@ -643,7 +666,7 @@ impl VidCutWindow {
             let Some((x, y)) = this.inner.scrub_from.get() else {
                 return;
             };
-            if this.drag_title(dx) {
+            if this.drag_title(dx) || this.drag_fade(dx) {
                 return;
             }
             let (resizing, moving) = {
@@ -717,6 +740,7 @@ impl VidCutWindow {
             };
             this.inner.scrub_from.set(None);
             this.drop_title();
+            this.drop_fade();
             let (resized, moved, track) = {
                 let mut view = this.inner.view.borrow_mut();
                 (
@@ -766,7 +790,10 @@ impl VidCutWindow {
             let inner = &this.inner;
             let model = inner.model.borrow();
             let view = inner.view.borrow();
+            let on_fade = tv::fade_at(&model, &view, x, y).is_some_and(|f| f.2);
             let cursor = if view.resize.is_some()
+                || view.fade_drag.is_some()
+                || on_fade
                 || view.title_resize.is_some()
                 || tv::title_at(&model, &view, x, y).is_some_and(|(_, edge)| edge)
                 || tv::image_edge_at(&model, &view, x, y).is_some()

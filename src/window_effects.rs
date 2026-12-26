@@ -69,7 +69,10 @@ pub(super) fn menu_section() -> gio::Menu {
         &list("vc.end-transition", "None", transitions()),
     );
     section.append_submenu(Some("Picture look"), &list("vc.look", "Normal", looks));
-    section.append(Some("Transition length…"), Some("vc.transition-length"));
+    section.append(
+        Some("Fade / transition length…"),
+        Some("vc.transition-length"),
+    );
     section
 }
 
@@ -130,7 +133,8 @@ impl VidCutWindow {
         };
         self.set_status(&match made {
             Some(t) => format!(
-                "The clip now {does} with: {}, {} s. Menu ▸ Transition length… changes how long.",
+                "The clip now {does} with: {}, {} s. Drag the yellow handle on the clip to make it \
+                 longer or shorter, or double-click it to type a number.",
                 t.about().name,
                 t.len as f64 / SECOND as f64
             ),
@@ -187,6 +191,47 @@ impl VidCutWindow {
         });
     }
 
+    /// Drags a fade's handle; false when none is being dragged.
+    pub(super) fn drag_fade(&self, dx: f64) -> bool {
+        const STEP: i64 = SECOND as i64 / 10;
+        let mut view = self.inner.view.borrow_mut();
+        // On a long video a pixel can be half a second. That is too coarse
+        // for a fade: a pixel is never more than a tenth.
+        let pps = view.pps.max(10.0);
+        let Some(d) = view.fade_drag.as_mut() else {
+            return false;
+        };
+        let max = self
+            .inner
+            .model
+            .borrow()
+            .clip(d.clip)
+            .map_or(d.from, |c| c.max_transition_len(d.side));
+        // Dragging into the clip makes it longer.
+        let dir = if d.side == Side::Start { 1.0 } else { -1.0 };
+        d.now = if dx.abs() < 3.0 {
+            d.from // a plain click
+        } else {
+            let len = d.from as i64 + (dx * dir / pps * SECOND as f64) as i64;
+            // Whole tenths of a second.
+            (((len + STEP / 2).max(0) / STEP * STEP) as Ns).clamp(MIN_LEN, max)
+        };
+        let say = length_label(d.side, d.now);
+        drop(view);
+        self.set_status(&say);
+        self.inner.area.queue_draw();
+        true
+    }
+
+    pub(super) fn drop_fade(&self) {
+        let dragged = self.inner.view.borrow_mut().fade_drag.take();
+        if let Some(d) = dragged.filter(|d| d.now != d.from) {
+            self.run_edit(&length_label(d.side, d.now), |m, _| {
+                m.set_transition_len(d.clip, d.side, d.now)
+            });
+        }
+    }
+
     /// Asks how long the selected clips' transitions take.
     pub(super) fn choose_transition_length(&self) {
         let ids = self.selection();
@@ -238,7 +283,7 @@ impl VidCutWindow {
         content.append(&grid);
         content.append(&buttons);
         let dialog = gtk::Window::builder()
-            .title("Transition length")
+            .title("Fade / transition length")
             .transient_for(&self.inner.window)
             .modal(true)
             .resizable(false)
@@ -257,13 +302,24 @@ impl VidCutWindow {
             let (enter, leave) = (ns(&start), ns(&end));
             d.close();
             if let Some(this) = Self::from_weak(&w) {
-                this.run_edit("Transition length changed.", |m, _| {
+                this.run_edit("Length changed.", |m, _| {
                     m.set_transition_lens(&ids, enter, leave)
                 });
             }
         });
         dialog.present();
     }
+}
+
+fn length_label(side: Side, len: Ns) -> String {
+    let end = match side {
+        Side::Start => "start",
+        Side::End => "end",
+    };
+    format!(
+        "The fade or transition at the {end} takes {:.1} seconds.",
+        len as f64 / SECOND as f64
+    )
 }
 
 fn has_fade(c: &Clip, side: Side) -> bool {

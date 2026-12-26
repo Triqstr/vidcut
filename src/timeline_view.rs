@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gtk::cairo;
 
 use crate::effects;
-use crate::model::{Clip, Lane, Model, Ns, SECOND, format_time};
+use crate::model::{Clip, Lane, Model, Ns, SECOND, Side, format_time};
 use crate::speech;
 use crate::titles::Title;
 use crate::volume::{Waveform, block_index as peak_index, db_label};
@@ -57,6 +57,8 @@ pub struct ViewState {
     pub title_resize: Option<(u64, Ns)>,
     /// A picture whose right edge is being dragged: (clip id, new length).
     pub resize: Option<(u64, Ns)>,
+    /// A fade or other transition whose handle is being dragged.
+    pub fade_drag: Option<FadeDrag>,
     /// Clips being dragged along the timeline: (clip ids, how far so far).
     pub moving: Option<(Vec<u64>, i64)>,
     /// The track they are being dragged to, when it is another one.
@@ -84,6 +86,7 @@ impl Default for ViewState {
             title_moving: None,
             title_resize: None,
             resize: None,
+            fade_drag: None,
             moving: None,
             moving_to: None,
         }
@@ -213,6 +216,111 @@ pub fn image_edge_at(model: &Model, view: &ViewState, x: f64, y: f64) -> Option<
 }
 
 const EDGE_GRAB: f64 = 7.0;
+
+/// A transition's handle being dragged: how long it was, and is now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FadeDrag {
+    pub clip: u64,
+    pub side: Side,
+    pub from: Ns,
+    pub now: Ns,
+}
+
+/// However far the timeline is zoomed out, a transition is drawn at least
+/// this wide. (On a 10-minute video a true 1-second fade is 2 pixels.)
+const FADE_MIN_W: f64 = 18.0;
+
+/// One transition as it is drawn on a clip.
+struct FadeMark {
+    side: Side,
+    /// The clip's end it belongs to, and its handle.
+    edge: f64,
+    handle: f64,
+    /// Its name and length, and where that is written: (left, width). `None`
+    /// when there is no room.
+    label: Option<(String, f64, f64)>,
+}
+
+/// The transitions of a clip drawn from `x0` to `x1`.
+fn fade_marks(clip: &Clip, pps: f64, x0: f64, x1: f64) -> Vec<FadeMark> {
+    let w = x1 - x0;
+    if w < 6.0 {
+        return Vec::new();
+    }
+    let px = |t: Ns| t as f64 / SECOND as f64 * pps;
+    let (enter, leave) = clip.transition_lens();
+    // Never past each other: they share the room the clip has left.
+    let sides = clip.enter.iter().chain(&clip.leave).count().max(1) as f64;
+    let spare = ((w - px(enter) - px(leave)) / sides).max(0.0);
+    let wide = |t: Ns| px(t) + (px(t).hypot(FADE_MIN_W) - px(t)).min(spare);
+    let mut marks = Vec::new();
+    // Room for the labels, between the handles.
+    let mut room = w - 16.0;
+    room -= clip.enter.as_ref().map_or(0.0, |_| wide(enter));
+    room -= clip.leave.as_ref().map_or(0.0, |_| wide(leave));
+    for (side, len) in [(Side::Start, enter), (Side::End, leave)] {
+        let Some(t) = clip.transition(side) else {
+            continue;
+        };
+        let (edge, handle) = match side {
+            Side::Start => (x0, x0 + wide(len)),
+            Side::End => (x1, x1 - wide(len)),
+        };
+        let name = match side {
+            _ if t.about().key != effects::FADE => t.about().name,
+            Side::Start => "Fade in",
+            Side::End => "Fade out",
+        };
+        let text = format!("{name} {:.1} s", len as f64 / SECOND as f64);
+        let text_w = text.chars().count() as f64 * 6.0 + 10.0;
+        let label = (room >= text_w + 8.0).then(|| {
+            room -= text_w + 8.0;
+            let left = match side {
+                Side::Start => handle + 8.0,
+                Side::End => handle - 8.0 - text_w,
+            };
+            (text, left, text_w)
+        });
+        marks.push(FadeMark {
+            side,
+            edge,
+            handle,
+            label,
+        });
+    }
+    marks
+}
+
+/// The transition at (x, y): its clip, which end, and whether this is its
+/// handle, which changes its length when dragged.
+pub fn fade_at(model: &Model, view: &ViewState, x: f64, y: f64) -> Option<(u64, Side, bool)> {
+    let lane = lane_at(y)?;
+    if x < view.scroll_x + LABEL_W {
+        return None;
+    }
+    let mut best: Option<(f64, (u64, Side, bool))> = None;
+    for c in model.clips().iter().filter(|c| c.in_lane(lane)) {
+        let (x0, x1) = (view.x_of(c.start), view.x_of(c.end()));
+        if x < x0 || x > x1 {
+            continue;
+        }
+        for m in fade_marks(c, view.pps, x0, x1) {
+            let off = (x - m.handle).abs();
+            let on_handle = off <= EDGE_GRAB;
+            let on_label = m
+                .label
+                .is_some_and(|(_, left, w)| x >= left && x <= left + w);
+            let inside = x >= m.edge.min(m.handle) && x <= m.edge.max(m.handle);
+            // Where two handles meet, each side of the line has its own.
+            let off = if inside { off - 0.5 } else { off };
+            if (on_handle || on_label || inside) && best.is_none_or(|(d, _)| off < d) {
+                best = Some((off, (c.id, m.side, on_handle)));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
 /// How close (in pixels) a dragged clip must come to something to snap to it.
 const SNAP_PX: f64 = 8.0;
 
@@ -450,6 +558,9 @@ fn group_color(group: u64) -> u32 {
     COLORS[(group as usize + COLORS.len() - 1) % COLORS.len()]
 }
 
+/// Fades and their handles.
+const FADE_COLOR: u32 = 0xffe27a;
+
 const TITLE_COLOR: u32 = 0xc2487a;
 
 fn draw_title(cr: &cairo::Context, v: &ViewState, t: &Title, top: f64, h: f64) {
@@ -515,6 +626,14 @@ fn draw_clip(
     left: f64,
     right: f64,
 ) {
+    // While a fade's handle is dragged, the clip shows the new length.
+    let mut dragged = None;
+    if let Some(d) = v.fade_drag.filter(|d| d.clip == clip.id) {
+        let mut c = clip.clone();
+        c.set_transition_len(d.side, d.now);
+        dragged = Some(c);
+    }
+    let clip = dragged.as_ref().unwrap_or(clip);
     let duration = match v.resize {
         Some((id, len)) if id == clip.id => len,
         _ => clip.duration,
@@ -585,22 +704,38 @@ fn draw_clip(
         cr.stroke().ok();
     }
 
-    // Fades and other transitions: a dark wedge at the start or end.
-    let (enter, leave) = clip.transition_lens();
-    for (len, edge, dir) in [(enter, x0 + 0.5, 1.0), (leave, x0 + 0.5 + w, -1.0)] {
-        if len > 0 {
-            let far = edge + dir * (len as f64 / SECOND as f64 * v.pps).min(w);
-            cr.move_to(edge, y);
-            cr.line_to(far, y);
-            cr.line_to(edge, y + h);
-            cr.close_path();
-            rgb(cr, 0x000000, 0.45);
+    // Fades and other transitions: a dark wedge at the start or end, with a
+    // handle to drag and, where there is room, what it is and how long.
+    for m in fade_marks(clip, v.pps, x0 + 0.5, x0 + 0.5 + w) {
+        cr.move_to(m.edge, y);
+        cr.line_to(m.handle, y);
+        cr.line_to(m.edge, y + h);
+        cr.close_path();
+        rgb(cr, 0x000000, 0.65);
+        cr.fill().ok();
+        cr.move_to(m.edge, y + h);
+        cr.line_to(m.handle, y);
+        cr.move_to(m.handle, y);
+        cr.line_to(m.handle, y + h);
+        rgb(cr, FADE_COLOR, 1.0);
+        cr.set_line_width(1.5);
+        cr.stroke().ok();
+        let grab = y + h / 2.0 + 6.0;
+        cr.arc(m.handle, grab, 5.0, 0.0, std::f64::consts::TAU);
+        rgb(cr, FADE_COLOR, 1.0);
+        cr.fill_preserve().ok();
+        rgb(cr, 0x000000, 0.8);
+        cr.set_line_width(1.0);
+        cr.stroke().ok();
+        // A linked video says it once, on the picture.
+        if let Some((text, at, text_w)) = m.label.filter(|_| !clip.linked || lane == Lane::Video) {
+            rounded(cr, at, grab - 8.0, text_w, 16.0, 4.0);
+            rgb(cr, 0x000000, 0.6);
             cr.fill().ok();
-            cr.move_to(edge, y + h);
-            cr.line_to(far, y);
-            rgb(cr, 0xffffff, 0.8);
-            cr.set_line_width(1.0);
-            cr.stroke().ok();
+            rgb(cr, FADE_COLOR, 1.0);
+            cr.set_font_size(11.0);
+            cr.move_to(at + 5.0, grab + 4.0);
+            cr.show_text(&text).ok();
         }
     }
 
@@ -633,12 +768,6 @@ fn draw_clip(
         }
         if let Some(look) = clip.look.as_deref().and_then(effects::find_look) {
             name.push_str(&format!("  ({})", look.name));
-        }
-        // The wedges show plain fades; the others are named.
-        for (t, end) in [(&clip.enter, "start"), (&clip.leave, "end")] {
-            if let Some(t) = t.as_ref().filter(|t| t.about().key != effects::FADE) {
-                name.push_str(&format!("  ({end}: {})", t.about().name));
-            }
         }
     }
     if image {
@@ -784,5 +913,41 @@ mod tests {
         assert_eq!(snap_delta(&m, &v, &[song], 73 * s / 10), 7 * s);
         // Nothing near: unchanged.
         assert_eq!(snap_delta(&m, &v, &[song], 2 * s), 2 * s);
+    }
+
+    /// John's case: on a long video a short fade was too thin to see.
+    #[test]
+    fn fades_can_be_seen_and_grabbed_at_any_zoom() {
+        let mut m = model(); // 10 s
+        let id = m.clips()[0].id;
+        m.set_transition(&[id], Side::Start, Some("fade")).unwrap();
+        m.set_transition(&[id], Side::End, Some("wipe")).unwrap();
+        for pps in [2.0, 6.0, 20.0, 100.0, 600.0] {
+            let v = ViewState {
+                pps,
+                ..Default::default()
+            };
+            let (x0, x1) = (v.x_of(0), v.x_of(10 * SECOND));
+            let marks = fade_marks(&m.clips()[0], pps, x0, x1);
+            let (a, b) = (marks[0].handle, marks[1].handle);
+            assert!(a - x0 >= pps && x1 - b >= pps, "at least its true length");
+            assert!(a <= b, "{pps}: they don't cross");
+            assert!(a - x0 >= 9.9 && x1 - b >= 9.9, "{pps}: wide enough to see");
+            if pps >= 100.0 {
+                assert!(a - x0 < pps + 2.0, "true to scale when zoomed in");
+            }
+            // The handles work on the picture and on its linked sound.
+            for lane in [Lane::Video, Lane::Audio] {
+                let y = lane_top(lane) + LANE_H / 2.0;
+                assert_eq!(fade_at(&m, &v, a - 1.0, y), Some((id, Side::Start, true)));
+                assert_eq!(fade_at(&m, &v, b + 1.0, y), Some((id, Side::End, true)));
+            }
+            let y = lane_top(Lane::Music) + LANE_H / 2.0;
+            assert_eq!(fade_at(&m, &v, a, y), None);
+        }
+        // The middle of the clip is still the clip.
+        let v = ViewState::default();
+        let y = lane_top(Lane::Video) + 5.0;
+        assert_eq!(fade_at(&m, &v, v.x_of(5 * SECOND), y), None);
     }
 }
