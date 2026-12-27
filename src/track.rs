@@ -9,6 +9,7 @@
 //! darker.
 
 use crate::model::{BoxKey, Ns, Rect, SECOND};
+use crate::sprite::{Area, Sprite};
 
 /// Alike enough, close to where the thing was going.
 const NEAR_ENOUGH: f32 = 0.6;
@@ -46,6 +47,7 @@ const COMES_IN: Ns = SECOND / 2;
 const EARLY: Ns = 10_000;
 
 /// A grey picture, a byte for each pixel.
+#[derive(Clone)]
 pub struct Picture {
     pub width: usize,
     pub height: usize,
@@ -247,6 +249,17 @@ pub struct Tracker {
     missed: Option<(Ns, Ns)>,
     /// Pictures not searched since the last one that was.
     skipped: usize,
+    /// The first picture, and the box in it.
+    start: Picture,
+    drawn: Place,
+    /// A small thing on a background that doesn't move along, such as a mouse
+    /// pointer, is followed by its own pixels only.
+    sprite: Option<Sprite>,
+    /// How often in a row it looked as if such a thing had left the box.
+    gone: usize,
+    /// The last moment it was lost for which the pictures were looked at once
+    /// more, with what became known later.
+    again: Option<Ns>,
     seen: Vec<Seen>,
 }
 
@@ -296,10 +309,20 @@ impl Tracker {
             doubt: None,
             missed: None,
             skipped: 0,
+            start: picture.clone(),
+            drawn: Place {
+                x: 0.0,
+                y: 0.0,
+                scale: 1.0,
+            },
+            sprite: None,
+            gone: 0,
+            again: None,
             seen: vec![(t, Some(rect))],
         };
         tracker.first = tracker.look(&picture.smaller(fine), tracker.place);
         tracker.recent = tracker.first.clone();
+        tracker.drawn = tracker.place;
         if tracker.first.detail() < MIN_DETAIL {
             return Err(
                 "That spot is too plain to follow. Draw the box so that it has some detail in \
@@ -548,14 +571,20 @@ impl Tracker {
     /// The box at `p`, cut off at the edges of the picture; None when it is
     /// all outside.
     fn rect(&self, p: Place) -> Option<Rect> {
-        let (w, h) = (self.size.0 * p.scale, self.size.1 * p.scale);
-        let cut = |middle: f64, len: f64, full: f64| {
-            let a = (middle - len / 2.0).max(0.0);
-            let b = (middle + len / 2.0).min(full);
+        let (w, h) = (self.size.0 * p.scale / 2.0, self.size.1 * p.scale / 2.0);
+        // A pointer that turned into something bigger is covered as well.
+        let [left, top, right, bottom] = self
+            .sprite
+            .as_ref()
+            .and_then(|s| s.reach())
+            .map_or([0.0; 4], |r| r.map(|r| r + 2.0));
+        let cut = |middle: f64, before: f64, after: f64, full: f64| {
+            let a = (middle - before).max(0.0);
+            let b = (middle + after).min(full);
             (b - a >= 1.0).then_some((a / full, (b - a) / full))
         };
-        let (x, w) = cut(p.x, w, self.width)?;
-        let (y, h) = cut(p.y, h, self.height)?;
+        let (x, w) = cut(p.x, w.max(left), w.max(right), self.width)?;
+        let (y, h) = cut(p.y, h.max(top), h.max(bottom), self.height)?;
         Some(Rect { x, y, w, h })
     }
 
@@ -567,14 +596,29 @@ impl Tracker {
         p.x < w || p.y < h || p.x > self.width - w || p.y > self.height - h
     }
 
-    /// Finds the thing in the next picture.
-    pub fn next(&mut self, picture: &Picture, t: Ns) {
+    /// Finds the thing in the next picture. When it only now becomes clear
+    /// what the thing is, gives the moment to go back to: the next picture
+    /// must then be the one of that moment.
+    pub fn next(&mut self, picture: &Picture, t: Ns) -> Option<Ns> {
         if let State::Out(since) | State::Missing(since) = self.state
             && t - since > LONG_GONE
             && self.skipped + 1 < NOW_AND_THEN
         {
             self.skipped += 1;
-            return self.not_found(self.place, t);
+            self.not_found(self.place, t);
+            return None;
+        }
+        if self.sprite.is_some() {
+            return self.next_sprite(picture, t);
+        }
+        // Often in the beginning: a pointer that leaves a button also changes
+        // the button, so there is only a moment to tell. Later not every
+        // time, because it takes a while.
+        let often = self.seen.len() < 60 || self.seen.len().is_multiple_of(3);
+        if often && self.cut_out(picture) {
+            let from = self.seen[0].0;
+            self.seen.clear();
+            return Some(from);
         }
         let fine = picture.smaller(self.fine);
         let rough = picture.smaller(self.rough);
@@ -616,6 +660,101 @@ impl Tracker {
             Some(found) => self.found(&fine, found, skipped, t),
             None => self.not_found(going, t),
         }
+        None
+    }
+
+    /// Whether a small thing has left the box as drawn, while its background
+    /// stayed. Then everything starts again, with that thing.
+    fn cut_out(&mut self, picture: &Picture) -> bool {
+        // In a big box that would be just any part of what is in it.
+        if self.size.0.max(self.size.1) > 0.17 * self.width {
+            return false;
+        }
+        let (w, h) = (self.size.0 / 2.0, self.size.1 / 2.0);
+        let drawn = Area {
+            x0: (self.drawn.x - w).round() as i32,
+            y0: (self.drawn.y - h).round() as i32,
+            x1: (self.drawn.x + w).round() as i32,
+            y1: (self.drawn.y + h).round() as i32,
+        };
+        self.sprite = Sprite::left(&self.start, picture, drawn);
+        if self.sprite.is_none() {
+            // It may look different where it went, so it isn't found there.
+            // (Not when it is simply being followed.)
+            let away = (self.place.x - self.drawn.x).hypot(self.place.y - self.drawn.y);
+            let followed = self.state == State::Found && away > w.min(h) / 2.0;
+            let gone = Sprite::gone(&self.start, picture, drawn).filter(|_| !followed);
+            self.gone = if gone.is_some() { self.gone + 1 } else { 0 };
+            if self.gone >= 3 {
+                self.sprite = gone;
+            }
+        }
+        if self.sprite.is_none() {
+            return false;
+        }
+        self.place = self.drawn;
+        self.speed = (0.0, 0.0);
+        self.state = State::Found;
+        self.missed = None;
+        self.skipped = 0;
+        true
+    }
+
+    /// A pointer that wasn't recognized for a moment went on meanwhile, most
+    /// likely in a straight line.
+    fn fill_gap(&mut self, to: Place, t: Ns) {
+        let (State::Missing(since), from) = (self.state, self.place) else {
+            return;
+        };
+        if t - since > SECOND / 4 {
+            return;
+        }
+        let gap = self.seen.partition_point(|s| s.0 < since);
+        let steps = (self.seen.len() - gap + 1) as f64;
+        for i in gap..self.seen.len() {
+            let part = (i - gap + 1) as f64 / steps;
+            self.seen[i].1 = self.rect(Place {
+                x: from.x + (to.x - from.x) * part,
+                y: from.y + (to.y - from.y) * part,
+                scale: 1.0,
+            });
+        }
+    }
+
+    fn next_sprite(&mut self, picture: &Picture, t: Ns) -> Option<Ns> {
+        let sprite = self.sprite.as_mut()?;
+        let going = Place {
+            x: self.place.x + self.speed.0,
+            y: self.place.y + self.speed.1,
+            scale: 1.0,
+        };
+        let skipped = std::mem::take(&mut self.skipped);
+        if let Some((x, y)) = sprite.find(picture, (going.x, going.y)) {
+            if let State::Missing(since) | State::SlidingOut(since) = self.state
+                && self.again.is_none_or(|a| a < since)
+                && sprite.look_again()
+            {
+                self.again = Some(since);
+                self.seen.retain(|s| s.0 < since);
+                return Some(since);
+            }
+            let place = Place { x, y, scale: 1.0 };
+            self.fill_gap(place, t);
+            self.found_at(place, skipped, t);
+            return None;
+        }
+        let last = (self.place.x, self.place.y);
+        if let State::Missing(since) | State::SlidingOut(since) = self.state
+            && let Some((x, y)) = sprite.look_back(picture, last)
+        {
+            self.seen.retain(|s| s.0 < since);
+            self.place = Place { x, y, scale: 1.0 };
+            self.speed = (0.0, 0.0);
+            self.state = State::Found;
+            return Some(since);
+        }
+        self.not_found(going, t);
+        None
     }
 
     fn found(&mut self, fine: &Small, found: (Place, f32), skipped: usize, t: Ns) {
@@ -626,6 +765,15 @@ impl Tracker {
             self.doubt = None;
             self.alike = found.1;
         }
+        self.found_at(place, skipped, t);
+        // Keep up with how it looks, but only while it is clearly seen.
+        let same = self.alike(fine, &self.recent, place);
+        if self.doubt.is_none() && (0.7..0.92).contains(&same) && !self.sticks_out(place) {
+            self.recent = self.look(fine, place);
+        }
+    }
+
+    fn found_at(&mut self, place: Place, skipped: usize, t: Ns) {
         let out = self.sticks_out(place);
         // It may have been back already in the pictures that were skipped.
         let mut earlier = skipped;
@@ -653,11 +801,6 @@ impl Tracker {
         };
         self.place = place;
         self.state = State::Found;
-        // Keep up with how it looks, but only while it is clearly seen.
-        let same = self.alike(fine, &self.recent, place);
-        if self.doubt.is_none() && (0.7..0.92).contains(&same) && !out {
-            self.recent = self.look(fine, place);
-        }
         self.seen.push((t, rect));
     }
 

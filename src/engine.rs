@@ -304,12 +304,16 @@ impl Engine {
                 }
             }
             let layer = self.box_layers[i].clone();
+            // A moving box is there from the beginning, unseen until its start.
+            // When a clip begins, GStreamer 1.28 shows the frame before once
+            // more, and the box would be ahead of the thing it hides.
+            let from = if b.keys.is_empty() { b.start } else { 0 };
             let clip = layer
                 .add_asset_full(
                     &asset,
-                    Some(gst::ClockTime::from_nseconds(b.start)),
+                    Some(gst::ClockTime::from_nseconds(from)),
                     Some(gst::ClockTime::ZERO),
-                    Some(gst::ClockTime::from_nseconds(end - b.start)),
+                    Some(gst::ClockTime::from_nseconds(end - from)),
                     ges::TrackType::VIDEO,
                 )
                 .map_err(|e| format!("Cannot draw a box: {e}"))?;
@@ -802,6 +806,9 @@ impl Following {
         let n = frame(from + 1000) / SECOND as u128;
         let from = (n * SECOND as u128 * format.fps_d.max(1) as u128)
             .div_ceil(format.fps_n.max(1) as u128) as Ns;
+        // Just inside it: right at its start, GStreamer 1.28 gives the frame
+        // before.
+        let from = from + 1;
         let until = until.min(model.duration());
         if from >= until {
             return Err("There is no video after this moment.".into());
@@ -812,7 +819,10 @@ impl Following {
         let (w, h) = even_size(format);
         let (w, h) = (w as f64, h as f64);
         let thin = (rect.w * w).min(rect.h * h).max(1.0);
-        let scale = (24.0 / thin).max(640.0 / w).min(1920.0 / w).min(1.0);
+        // A small box can hold something smaller still, like a mouse pointer.
+        let small = (rect.w * w).max(rect.h * h) * 1920.0 / w.max(1920.0) <= 320.0;
+        let detail = if small { 1.0 } else { 24.0 / thin };
+        let scale = detail.max(640.0 / w).min(1920.0 / w).min(1.0);
         let size = |v: f64| ((v * scale / 4.0).round() as i32 * 4).max(16);
         let bin = gst::parse::bin_from_description(
             &format!(
@@ -929,9 +939,13 @@ fn follow(
     let mut waited = 0;
     // The first moment not looked at yet.
     let mut next = from;
+    // Going back takes a moment. Until this picture comes, the ones that were
+    // on their way still arrive.
+    let mut going_back: Option<Ns> = None;
+    let mut late = 0;
     while !stopped() {
         let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(200)) else {
-            if sink.is_eos() {
+            if sink.is_eos() && going_back.is_none() {
                 break;
             }
             if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
@@ -950,11 +964,24 @@ fn follow(
             }
             continue;
         };
+        let Some(t) = sample.buffer().and_then(|b| b.pts()).map(|t| t.nseconds()) else {
+            continue;
+        };
+        if let Some(back) = going_back {
+            if t > back + 1_000_000 {
+                late += 1;
+                if late % 100 == 0 {
+                    if late > 500 {
+                        return Err(fail.into());
+                    }
+                    let _ = go_to(next + 1);
+                }
+                continue;
+            }
+            going_back = None;
+        }
         waited = 0;
-        let (Some(t), Some(picture)) = (
-            sample.buffer().and_then(|b| b.pts()).map(|t| t.nseconds()),
-            grey_picture(&sample),
-        ) else {
+        let Some(picture) = grey_picture(&sample) else {
             continue;
         };
         if t + 1000 < next {
@@ -967,7 +994,15 @@ fn follow(
         shared.at.store(t, Ordering::Relaxed);
         match &mut tracker {
             None => tracker = Some(Tracker::new(&picture, rect, t)?),
-            Some(tracker) => tracker.next(&picture, t),
+            Some(tracker) => {
+                if let Some(back) = tracker.next(&picture, t) {
+                    // (Just inside that frame, see above.)
+                    go_to(back + 1).map_err(|_| fail)?;
+                    next = back;
+                    going_back = Some(back);
+                    late = 0;
+                }
+            }
         }
     }
     let tracker = tracker.ok_or(fail)?;
@@ -1176,6 +1211,8 @@ pub fn moment_of_picture(uri: &str, t: Ns) -> Result<Ns, String> {
             }
         }
         if let Some((a, b)) = found {
+            // (Its end can be rounded up into the next picture.)
+            let b = b.saturating_sub(2);
             // The middle of what is left of the picture.
             let a = if b > t { a.max(t) } else { a };
             return Ok(((a + b).saturating_sub(MOMENT) / 2).min(b.saturating_sub(MOMENT)));
@@ -1627,7 +1664,8 @@ fn round_off(clip: &ges::Clip, color: u32) -> Result<(), String> {
 }
 
 /// Makes a moving box glide: its place, size and on/off follow the box's
-/// points, using GStreamer control sources on the box's picture.
+/// points, using GStreamer control sources on the box's picture. The clip
+/// begins at 0, before the box does.
 fn animate_box(clip: &ges::Clip, b: &CoverBox, end: Ns, fw: f64, fh: f64) -> Result<(), String> {
     use gst_controller::prelude::*;
     let source = clip
@@ -1642,19 +1680,23 @@ fn animate_box(clip: &ges::Clip, b: &CoverBox, end: Ns, fw: f64, fh: f64) -> Res
     times.extend(b.keys.iter().map(|k| k.t.clamp(b.start, end)));
     times.sort();
     times.dedup();
-    let rel = |t: Ns| gst::ClockTime::from_nseconds(t - b.start);
+    let at = gst::ClockTime::from_nseconds;
     let curve = |name: &str, mode, value: &dyn Fn(Ns) -> f64| -> Result<(), String> {
         let cs = gst_controller::InterpolationControlSource::new();
         cs.set_mode(mode);
         for &t in &times {
-            cs.set(rel(t), value(t));
+            cs.set(at(t), value(t));
         }
         // An on/off change happens at its moment, not gradually: pin the
         // value just before each point too.
         if mode == gst_controller::InterpolationMode::None {
+            if b.start > 0 {
+                cs.set(gst::ClockTime::ZERO, 0.0);
+                cs.set(at(b.start - 1), 0.0);
+            }
             for k in &b.keys {
                 if k.t > b.start && k.t <= end {
-                    cs.set(rel(k.t - 1), value(k.t - 1));
+                    cs.set(at(k.t - 1), value(k.t - 1));
                 }
             }
         }
@@ -2222,6 +2264,52 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         panic!("following took too long");
+    }
+
+    /// tests/media/pointer.mp4 (640 x 360, 3 s): a mouse pointer of 13 x 20
+    /// rests on a page until frame 30, then goes 7 right and 2 down in each
+    /// frame, off the page and onto a button, until frame 75.
+    #[test]
+    fn a_box_follows_a_mouse_pointer() {
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("pointer.mp4")).unwrap());
+        m.append(v).unwrap();
+        for from in [0, SECOND / 2] {
+            let rect = Rect {
+                x: 111.0 / 640.0,
+                y: 92.0 / 360.0,
+                w: 32.0 / 640.0,
+                h: 36.0 / 360.0,
+            };
+            let found = follow_all(&m, rect, from);
+            assert_eq!(found.lost, None);
+            let mut b = CoverBox {
+                id: 0,
+                x: 0.0,
+                y: 0.0,
+                w: 0.1,
+                h: 0.1,
+                color: 0,
+                round: false,
+                start: from,
+                end: None,
+                keys: Vec::new(),
+            };
+            b.follow(found.keys, None);
+            for i in from * 30 / SECOND..90 {
+                let n = i.clamp(30, 75) as f64 - 30.0;
+                let (x, y) = (120.0 + n * 7.0, 100.0 + n * 2.0);
+                let r = b.rect_at(i * SECOND / 30);
+                let (left, top) = (r.x * 640.0, r.y * 360.0);
+                let covers = left <= x + 1.0
+                    && top <= y + 1.0
+                    && left + r.w * 640.0 >= x + 12.0
+                    && top + r.h * 360.0 >= y + 19.0;
+                assert!(covers, "frame {i}: pointer at {x},{y}, box {left},{top}");
+            }
+        }
     }
 
     /// tests/media/moving.mp4 (320 x 180, 4 s): a 40 x 24 pattern swings

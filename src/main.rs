@@ -5,6 +5,7 @@ mod engine;
 mod help;
 mod model;
 mod speech;
+mod sprite;
 mod timeline_view;
 mod titles;
 mod track;

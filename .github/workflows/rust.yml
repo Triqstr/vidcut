@@ -1,22 +1,36 @@
+# Builds VidCut and runs its tests on GitHub's computers after each push.
+# Results: https://github.com/Triqstr/vidcut/actions
 name: Rust
 
 on:
   push:
-    branches: [ "master" ]
+    branches: [ "Develop", "master" ]
   pull_request:
-    branches: [ "master" ]
+    branches: [ "Develop", "master" ]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   build:
-
-    runs-on: ubuntu-latest
+    name: Build and test
+    # A fixed version, so a new Ubuntu can't break the check by surprise.
+    # GStreamer 1.28 or newer is needed for all the tests to pass.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
+    - name: Install the libraries VidCut needs
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential pkg-config libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libges-1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav fonts-dejavu-core xvfb xauth
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --locked
+    # The tests need a screen, and GitHub's computers have none: xvfb-run
+    # makes a pretend one.
     - name: Run tests
-      run: cargo test --verbose
+      run: xvfb-run -a cargo test --locked

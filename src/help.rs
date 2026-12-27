@@ -412,6 +412,7 @@ A photo or video with another shape than your finished video has black bars. Dra
 • The box hides when the thing leaves the picture, and comes back with it.
 • When VidCut can't see the thing (something is in front of it, or it turned around), the box waits at the last place. VidCut tells you where that happened and puts the red line there.
 • If the box slips off, stop there, drag it back over the thing and choose <b>Menu ▸ Follow from here</b> (Shift+C). Everything before that stays as it was.
+• The mouse pointer in a screen recording works too, also when it turns into a hand or a text cursor. Start where the pointer rests for a moment, and draw the box close around it. In a blurry recording, or where the pointer passes over a moving video, VidCut can lose it: check extra carefully.
 • To follow it only for a while, mark that part with I and O first, with the red line inside it.
 • It works best with things that keep their look, such as text, signs and logos. A plain area with no edges or details can't be followed. In a list with names that are nearly the same, check extra carefully.
 • Do your cutting, speed changes and zooming first. The box doesn't move along when you change those later.
