@@ -89,7 +89,9 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 ## Installing on Sparky / Debian
 
-Install the package; apt pulls in everything it needs:
+Download the `.deb` file from the [newest release](https://github.com/Triqstr/vidcut/releases/latest),
+open a terminal in the folder you saved it in, and install it; apt pulls in
+everything it needs:
 
     sudo apt install ./vidcut_0.22.2_amd64.deb
 
@@ -97,8 +99,7 @@ VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remov
 
 To update later, click **Settings ▸ Check for updates…** in VidCut. It looks
 for the newest release on GitHub, downloads its `.deb`, asks for your password
-to install it, and then restarts. The check needs the GitHub releases page to be
-public.
+to install it, and then restarts.
 
 Without the package, these libraries are needed at run time:
 
@@ -170,3 +171,9 @@ VidCut is free. If it is useful to you, you can support it on [Ko-fi](https://ko
 I am not a programmer by background. The code was written with the help of an
 AI assistant (Claude, by Anthropic). I direct the design and test each version.
 Bug reports and code reviews are welcome.
+
+## License
+
+VidCut is free software under the [MIT License](LICENSE): anyone may use,
+change and share it, as long as the copyright and license text stay with it.
+It comes with no warranty.

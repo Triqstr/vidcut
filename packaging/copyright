@@ -1,8 +1,34 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: vidcut
 Source: https://github.com/Triqstr/vidcut
+Comment:
+ The program also contains Rust libraries by other people, under their own
+ licenses (MIT, Apache-2.0, MPL-2.0 and similar). Cargo.lock in the source
+ lists each one with its version; their source code is at https://crates.io.
+ .
+ gst-plugin-gtk4, which shows the preview, is under the Mozilla Public
+ License 2.0 (https://mozilla.org/MPL/2.0/) and is used unchanged. Its source
+ code is at https://crates.io/crates/gst-plugin-gtk4.
 
 Files: *
-Copyright: 2026 Triqstr
-License: none-chosen
- No license has been chosen yet. All rights reserved by the author.
+Copyright: 2026 Ward's Computing
+License: Expat
+
+License: Expat
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
