@@ -82,11 +82,16 @@ impl Title {
         self.text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    /// How many letters and words it has.
+    fn counts(&self) -> (usize, usize) {
+        let letters = self.text.chars().filter(|c| !c.is_whitespace()).count();
+        (letters, self.text.split_whitespace().count())
+    }
+
     /// When the title has fully arrived: a good moment to look at it.
     pub fn settled_at(&self) -> Ns {
         let d = secs(self.duration);
-        let n = self.text.chars().filter(|c| !c.is_whitespace()).count();
-        let words = self.text.split_whitespace().count();
+        let (n, words) = self.counts();
         let t = if self.effect == Effect::Credits {
             d / 2.0
         } else {
@@ -106,6 +111,7 @@ pub enum Effect {
     Fade,
     Typewriter,
     DropLetters,
+    SpinLetters,
     Words,
     Pop,
     Slide,
@@ -118,8 +124,9 @@ pub enum Effect {
 }
 
 impl Effect {
-    pub const ALL: [Effect; 13] = [
+    pub const ALL: [Effect; 14] = [
         Effect::DropLetters,
+        Effect::SpinLetters,
         Effect::Typewriter,
         Effect::Pop,
         Effect::Words,
@@ -141,6 +148,10 @@ impl Effect {
             Effect::Fade => ("Fade", "Fades in gently, then fades out."),
             Effect::Typewriter => ("Typewriter", "Types itself out, one letter at a time."),
             Effect::DropLetters => ("Dropping letters", "Letters fall in one by one and bounce."),
+            Effect::SpinLetters => (
+                "Rotating letters",
+                "Letters spin in, wait to be read, spin away.",
+            ),
             Effect::Words => ("Word by word", "Each word pops in after the one before."),
             Effect::Pop => ("Pop", "Springs up from nothing to full size."),
             Effect::Slide => (
@@ -161,8 +172,11 @@ impl Effect {
 /// there is always a moment to read it.
 fn in_time(effect: Effect, letters: usize, words: usize, dur: f64) -> f64 {
     let n = letters.max(1) as f64;
+    if effect == Effect::SpinLetters {
+        return spin_time(n, words, dur);
+    }
     let natural = match effect {
-        Effect::Plain | Effect::Credits => 0.0,
+        Effect::Plain | Effect::Credits | Effect::SpinLetters => 0.0,
         Effect::Fade => 0.8,
         Effect::Typewriter => 0.08 * n,
         Effect::DropLetters => 0.06 * (n - 1.0) + 0.7,
@@ -176,9 +190,21 @@ fn in_time(effect: Effect, letters: usize, words: usize, dur: f64) -> f64 {
     natural.min(dur * 0.6)
 }
 
+/// Seconds rotating letters take to arrive, and again to leave. The pause to
+/// read them comes first: with many words in a short time they spin faster.
+fn spin_time(letters: f64, words: usize, dur: f64) -> f64 {
+    let read = 0.6 + 0.3 * words as f64;
+    let room = ((dur - read) / 2.0).clamp(dur * 0.15, dur * 0.3);
+    (0.07 * (letters - 1.0) + SPIN).min(room)
+}
+
+/// Seconds one letter takes to spin into place.
+const SPIN: f64 = 0.9;
+
 /// Seconds the title takes to leave.
-fn out_time(effect: Effect, dur: f64) -> f64 {
+fn out_time(effect: Effect, letters: usize, words: usize, dur: f64) -> f64 {
     match effect {
+        Effect::SpinLetters => in_time(effect, letters, words, dur),
         Effect::Plain | Effect::Credits => 0.0,
         Effect::Slide => 0.6f64.min(dur * 0.25),
         _ => 0.5f64.min(dur * 0.25),
@@ -218,6 +244,8 @@ struct Pose {
     dy: f64,
     scale: f64,
     alpha: f64,
+    /// Turned clockwise, in full circles.
+    turn: f64,
 }
 
 const REST: Pose = Pose {
@@ -225,6 +253,7 @@ const REST: Pose = Pose {
     dy: 0.0,
     scale: 1.0,
     alpha: 1.0,
+    turn: 0.0,
 };
 
 /// Where a letter is among the others.
@@ -239,8 +268,9 @@ struct Place {
 /// One letter's own movement, `t` seconds into a title lasting `dur`.
 fn letter_pose(effect: Effect, t: f64, dur: f64, p: Place) -> Pose {
     let arrive = in_time(effect, p.letters, p.words, dur);
-    // The i-th of n starts so that the last one lands exactly at `arrive`.
-    let turn = |i: usize, n: usize, each: f64| {
+    // How far the i-th of n is, `t` seconds into a movement: they start one
+    // after the other so that the last one is done exactly at `arrive`.
+    let turn_at = |t: f64, i: usize, n: usize, each: f64| {
         let each = each.min(arrive).max(1e-3);
         let step = if n > 1 {
             (arrive - each) / (n - 1) as f64
@@ -249,6 +279,7 @@ fn letter_pose(effect: Effect, t: f64, dur: f64, p: Place) -> Pose {
         };
         (t - i as f64 * step) / each
     };
+    let turn = |i, n, each| turn_at(t, i, n, each);
     match effect {
         Effect::Typewriter => {
             let shown = t >= (p.letter as f64) * arrive / p.letters.max(1) as f64;
@@ -262,6 +293,26 @@ fn letter_pose(effect: Effect, t: f64, dur: f64, p: Place) -> Pose {
             Pose {
                 dy: -(1.0 - bounce(u)),
                 alpha: (u * 5.0).clamp(0.0, 1.0),
+                ..REST
+            }
+        }
+        Effect::SpinLetters => {
+            // Once round into place, and once round again on the way out.
+            let leave = out_time(effect, p.letters, p.words, dur);
+            // Short enough that they always visibly follow one another.
+            let each = if p.letters > 1 {
+                SPIN.min(arrive * 0.6)
+            } else {
+                SPIN
+            };
+            let u = ease_out(turn(p.letter, p.letters, each));
+            let o = turn_at(t - (dur - leave), p.letter, p.letters, each).clamp(0.0, 1.0);
+            let o = o.powi(3);
+            let here = u * (1.0 - o);
+            Pose {
+                scale: 0.2 + 0.8 * here,
+                alpha: (here * 2.0).min(1.0),
+                turn: u - 1.0 + o,
                 ..REST
             }
         }
@@ -286,7 +337,7 @@ fn letter_pose(effect: Effect, t: f64, dur: f64, p: Place) -> Pose {
 fn whole_pose(effect: Effect, t: f64, dur: f64, letters: usize, words: usize) -> Pose {
     let arrive = in_time(effect, letters, words, dur);
     let u = if arrive > 0.0 { t / arrive } else { 1.0 };
-    let leave = out_time(effect, dur);
+    let leave = out_time(effect, letters, words, dur);
     // 0 while showing, up to 1 at the very end.
     let o = if leave > 0.0 {
         ((t - (dur - leave)) / leave).clamp(0.0, 1.0)
@@ -301,6 +352,8 @@ fn whole_pose(effect: Effect, t: f64, dur: f64, letters: usize, words: usize) ->
         Effect::Fade | Effect::Wave | Effect::Shine | Effect::Rainbow => {
             pose.alpha = pose.alpha.min(u.clamp(0.0, 1.0));
         }
+        // Each letter leaves by itself.
+        Effect::SpinLetters => pose.alpha = 1.0,
         Effect::Pop => {
             pose.scale = spring(u).max(0.0) * (1.0 - o * o);
             pose.alpha = pose.alpha.min((u * 4.0).clamp(0.0, 1.0));
@@ -334,11 +387,13 @@ fn whole_pose(effect: Effect, t: f64, dur: f64, letters: usize, words: usize) ->
 pub fn is_still(title: &Title, t: Ns) -> bool {
     let (t, d) = (secs(t), secs(title.duration));
     let settled = secs(title.settled_at() - title.start);
+    let (letters, words) = title.counts();
+    let leaving = d - out_time(title.effect, letters, words, d);
     match title.effect {
         Effect::Wave | Effect::Neon | Effect::Shine | Effect::Rainbow | Effect::Credits => false,
         // The typing mark blinks a little longer.
-        Effect::Typewriter => t > settled + CURSOR_STAYS && t < d - out_time(title.effect, d),
-        e => t > settled && t < d - out_time(e, d),
+        Effect::Typewriter => t > settled + CURSOR_STAYS && t < leaving,
+        _ => t > settled && t < leaving,
     }
 }
 
@@ -414,6 +469,8 @@ pub fn band(title: &Title, w: u32, h: u32) -> (i32, i32) {
     let (above, below) = match title.effect {
         Effect::DropLetters => (1.7, 0.4),
         Effect::Rise => (0.4, 1.5),
+        // Wide letters reach further up and down while on their side.
+        Effect::SpinLetters => (0.8, 0.8),
         Effect::Pop => (0.4 + 0.1 * a.h / line, 0.4 + 0.1 * a.h / line),
         _ => (0.5, 0.5),
     };
@@ -612,6 +669,9 @@ pub fn draw(cr: &cairo::Context, title: &Title, w: f64, h: f64, t: Ns) -> Result
             let up = line * 0.35;
             cr.translate(l.x - shift + l.w / 2.0, l.base - up + p.dy * line);
             cr.scale(p.scale, p.scale);
+            if p.turn != 0.0 {
+                cr.rotate(p.turn * std::f64::consts::TAU);
+            }
             cr.translate(-l.w / 2.0, up);
             one.set_text(&l.text);
             paint(l, p.alpha)?;
@@ -833,6 +893,32 @@ mod tests {
         assert!(top(1.0) > top(2.0) && top(2.0) > top(3.0));
         // Fades are partly see-through.
         assert!(count(Effect::Fade, 0.02) == 0 && count(Effect::Fade, 3.98) == 0);
+    }
+
+    #[test]
+    fn rotating_letters_wait_upright_to_be_read() {
+        let place = |letter, letters, words| Place {
+            letter,
+            letters,
+            word: 0,
+            words,
+        };
+        let e = Effect::SpinLetters;
+        // Letters, words, seconds shown, and the least seconds of pause.
+        for (n, words, dur, pause) in [(13, 3, 4.0, 1.5), (60, 11, 8.0, 3.8), (5, 1, 2.0, 0.8)] {
+            let still = |t: f64| (0..n).all(|i| letter_pose(e, t, dur, place(i, n, words)) == REST);
+            let steps = (dur * 100.0) as usize;
+            let waits = (0..steps).filter(|&i| still(i as f64 / 100.0)).count() as f64 / 100.0;
+            assert!(waits >= pause, "{n} letters in {dur} s wait only {waits} s");
+            // They turn on the way in, and the first one leaves first.
+            assert!(letter_pose(e, 0.1, dur, place(0, n, words)).turn < -0.1);
+            let late = |i| letter_pose(e, dur - 0.25, dur, place(i, n, words)).turn;
+            assert!(late(0) > 0.1 && late(0) > late(n - 1));
+        }
+        // While they wait they look like any other title.
+        let (spin, plain) = (title(e), title(Effect::Plain));
+        let shot = |t: &Title| pixels(t, 320, 180, (0, 180), at(2.0)).unwrap();
+        assert!(shot(&spin) == shot(&plain));
     }
 
     #[test]

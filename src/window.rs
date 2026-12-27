@@ -9,7 +9,6 @@ use ges::prelude::*;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
-use crate::ask::Kind;
 use crate::engine::{self, Engine};
 use crate::model::{EditResult, Lane, MAX_SPEED, MIN_SPEED, Model, Ns, SECOND, Side, format_time};
 use crate::timeline_view::{self as tv, Hit, ViewState};
@@ -203,8 +202,8 @@ pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("crop", &["z"], |w| w.choose_crop()),
     ("freeze", &["h"], |w| w.freeze_frame()),
     ("transition-length", &[], |w| w.choose_transition_length()),
-    ("ask-claude", &[], |w| w.ask_claude(Kind::Help)),
-    ("request-feature", &[], |w| w.ask_claude(Kind::Feature)),
+    ("ask-claude", &[], |w| w.ask_claude()),
+    ("request-feature", &[], |w| w.request_feature()),
     ("help", &["F1"], |w| {
         crate::help::show(w.inner.window.upcast_ref(), 0)
     }),

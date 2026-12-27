@@ -249,7 +249,7 @@ Choose <b>Menu ▸ Lower music under speech…</b> again. Move the slider, or cl
     Topic {
         title: "Titles",
         actions: &["add-title", "edit-title", "delete-title"],
-        body: "Titles are words over the video that arrive with an effect: letters that drop and bounce, a typewriter, a neon sign, rolling credits and more. The background is see-through, so the video shows behind the letters.
+        body: "Titles are words over the video that arrive with an effect: letters that drop and bounce, letters that rotate, a typewriter, a neon sign, rolling credits and more. The background is see-through, so the video shows behind the letters.
 
 <b>Add a title</b>
 1. Put the red line where the title should start. (Or mark a part with I and O, and the title shows for just that part.)
@@ -259,6 +259,9 @@ Choose <b>Menu ▸ Lower music under speech…</b> again. Move the slider, or cl
 5. Pick a font, size and colour if you like, and how many seconds it shows. <b>Dark edge</b> keeps the letters readable on a bright picture.
 6. Drag the title on the small picture to where you want it: up, down or sideways.
 7. Click <b>Add title</b>.
+
+<b>Letters that rotate</b>
+Pick <b>Rotating letters</b> in the effect list. The letters spin into place one after the other, wait so the words can be read, then spin away. For a longer pause, raise <b>Seconds</b>. With many words in a short time the letters spin faster, to leave more time for reading.
 
 <b>Put it somewhere else later</b>
 • Drag the title on the video, while the red line is inside its time. Or double-click it and drag it on the small picture. It catches on the middle of the picture, where a blue line shows.
@@ -476,26 +479,34 @@ If you are already up to date, VidCut says so. The version you have is shown at 
     },
     Topic {
         title: "Asking Claude",
-        actions: &["ask-claude", "request-feature"],
-        body: "Claude is an AI assistant on the web. It can explain how to do something in VidCut, or help you ask for a new feature. It costs nothing extra: a free Claude account is enough.
+        actions: &["ask-claude"],
+        body: "Claude is an AI assistant on the web. It can explain how to do something in VidCut. It costs nothing extra: a free Claude account is enough.
 
 <b>Ask how to do something</b>
 1. Choose <b>Help ▸ Ask Claude…</b>
 2. Type your question and click <b>Copy and open Claude</b> (or press Ctrl+Enter). VidCut copies your question together with these how-tos, and opens the Claude website in your web browser.
 3. Sign in if it asks.
-4. Click in the message box, press Ctrl+V to paste, then press Enter.
+4. Click in the message box, paste with Ctrl+V or a middle click, then press Enter.
 
-Keep VidCut open until you have pasted. A long text can show up as a small box in the message instead of as words; that is fine.
-
-<b>Ask for a new feature</b>
-1. Choose <b>Help ▸ Request a feature…</b>
-2. Type your idea, click <b>Copy and open Claude</b> and paste it there the same way. If VidCut can already do it, Claude should tell you how. Otherwise it may ask you something, and then it writes a clear request.
-3. Copy that request. Back in VidCut, click <b>Post a request…</b> to open VidCut's page on GitHub, and paste it there. This needs a free GitHub account, and anyone can read what you post.
-This doesn't add the feature to VidCut: it goes to the people who make VidCut, and a new feature comes with an update.
+Keep VidCut open until you have pasted, and don't select other text before that: a middle click pastes what you selected last. A long text can show up as a small box in the message instead of as words; that is fine.
 
 <b>Good to know</b>
 • VidCut itself sends nothing. Claude gets only what you paste: your text, VidCut's version number and these how-tos. Your videos and projects are not in it.
 • Claude can make mistakes. If a button or menu it names isn't there, look in these how-tos.",
+    },
+    Topic {
+        title: "Requesting a feature",
+        actions: &["request-feature"],
+        body: "Is there something VidCut can't do yet? You can ask for it.
+
+1. Choose <b>Help ▸ Request a feature…</b>
+2. Type your idea and click <b>Post a request…</b> (or press Ctrl+Enter). VidCut opens its requests page on GitHub in your web browser, with your text filled in.
+3. Sign in if it asks. A GitHub account is free.
+4. Click the green button on that page to post it. Nothing is posted before you do that.
+
+A request is only a message to the maker of VidCut, who decides what gets added. It doesn't change VidCut. If the feature is made, it comes with an update.
+
+Everyone can read what you post, so leave out anything private.",
     },
     Topic {
         title: "Using Help",

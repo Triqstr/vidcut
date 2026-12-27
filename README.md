@@ -49,7 +49,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Set the volume of the selected clips by hand, or mute them | Menu ▸ Volume… | V |
 | Move an MP3 (such as speech) to the Audio track, so it can play together with music; or back down | drag it up or down | |
 | Lower the music while someone talks on the Audio track; it comes back up after (keeps following when you edit) | Menu ▸ Lower music under speech… | |
-| Add an animated title: type it, pick an effect, drag it into place (13 effects) | Menu ▸ Add title… | T |
+| Add an animated title: type it, pick an effect, drag it into place (14 effects) | Menu ▸ Add title… | T |
 | Change a title: double-click it in the Titles track or on the picture | Menu ▸ Change title… | |
 | Fade the selected clips in (picture and sound); choose it again to remove it | Menu ▸ Fade in | F |
 | Fade the selected clips out | Menu ▸ Fade out | Shift+F |
@@ -65,7 +65,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Make the selected box a circle or oval, or a normal box again | Menu ▸ Round box / normal box | |
 | How-tos for every feature | Help | F1 |
 | Ask Claude how to do something: VidCut copies your question with its how-tos and opens the Claude website, where you paste it (a free account is enough) | Help ▸ Ask Claude… | |
-| Get help writing down an idea for a new feature, to post on GitHub | Help ▸ Request a feature… | |
+| Send an idea for a new feature to the maker of VidCut: opens the requests page on GitHub with your text filled in (needs a free GitHub account) | Help ▸ Request a feature… | |
 | Check for a newer VidCut and install it | Settings ▸ Check for updates… | |
 | Clear selection and marks | | Esc |
 
@@ -91,7 +91,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.20.0_amd64.deb
+    sudo apt install ./vidcut_0.21.0_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 
@@ -136,7 +136,7 @@ VidCut is in **alpha**. That means:
 - The features listed above work, but only a few people (mostly the author)
   have used it, so there are probably bugs no one has found yet.
 - New features are added often, and things may still change.
-- Version numbers start with **0** (for example 0.20.0) until VidCut reaches
+- Version numbers start with **0** (for example 0.21.0) until VidCut reaches
   1.0. Before 1.0, an update may change how things work.
 
 Goals before 1.0:

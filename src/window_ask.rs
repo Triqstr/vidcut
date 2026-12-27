@@ -1,26 +1,78 @@
-//! Help ▸ Ask Claude… and Help ▸ Request a feature…: a window to type in. It
-//! copies the text from `ask.rs` and opens the Claude website to paste it in.
+//! Help ▸ Ask Claude… and Help ▸ Request a feature…: a window to type in, that
+//! copies the text from `ask.rs` and opens a page in the web browser.
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
 use super::VidCutWindow;
-use crate::ask::{self, Kind};
+use crate::ask;
+
+/// What such a window says and does.
+struct Form {
+    title: &'static str,
+    about: &'static str,
+    example: &'static str,
+    steps: &'static str,
+    button: &'static str,
+    /// From what was typed: the text to copy, the page to open, and what to
+    /// say once it is open.
+    go: fn(&str) -> (String, String, &'static str),
+}
 
 impl VidCutWindow {
-    pub(super) fn ask_claude(&self, kind: Kind) {
-        let (title, about, hint) = match kind {
-            Kind::Help => (
-                "Ask Claude",
-                "What would you like to know about VidCut?",
-                "For example: How do I make the music fade out at the end?",
-            ),
-            Kind::Feature => (
-                "Request a feature",
-                "What should VidCut be able to do? Claude helps you write it down clearly.",
-                "For example: I want to turn a video that was filmed sideways.",
-            ),
-        };
+    /// Copies the question with the how-tos, to paste in a chat with Claude.
+    pub(super) fn ask_claude(&self) {
+        self.show_form(Form {
+            title: "Ask Claude",
+            about: "What would you like to know about VidCut?",
+            example: "For example: How do I make the music fade out at the end?",
+            steps: "This is free. VidCut copies your text together with its help, and opens the \
+                    Claude website in your web browser. There:\n\
+                    1. Sign in if it asks. A free Claude account is enough.\n\
+                    2. Click in the message box, then press Ctrl+V or middle-click to paste.\n\
+                    3. Press Enter to send it.",
+            button: "Copy and open Claude",
+            go: |typed| {
+                (
+                    ask::question(typed),
+                    ask::CLAUDE_URL.to_string(),
+                    "✓ Copied. Now paste it into Claude with Ctrl+V or a middle click. \
+                     Keep VidCut open until you have pasted it.",
+                )
+            },
+        });
+    }
+
+    /// Opens the page for posting an idea to the maker of VidCut.
+    pub(super) fn request_feature(&self) {
+        self.show_form(Form {
+            title: "Request a feature",
+            about: "What would you like VidCut to do?",
+            example: "For example: I want to turn a video that was filmed sideways.",
+            steps: "Your request is a message to the maker of VidCut, who decides what gets \
+                    added. It doesn't change VidCut.\n\n\
+                    VidCut opens its requests page on GitHub in your web browser, with your \
+                    text filled in. Sign in if it asks (a GitHub account is free), then click \
+                    the green button there to post it. Everyone can read what you post.",
+            button: "Post a request…",
+            go: |typed| {
+                let (page, filled) = ask::request_page(typed);
+                (
+                    ask::request(typed),
+                    page,
+                    if filled {
+                        "✓ Opened in your web browser. Nothing is posted until you click the \
+                         green button there. If your text isn't there, paste it with Ctrl+V."
+                    } else {
+                        "✓ Copied, because it is too long to fill in by itself. Paste it on the \
+                         page with Ctrl+V or a middle click, and add a short title."
+                    },
+                )
+            },
+        });
+    }
+
+    fn show_form(&self, form: Form) {
         let label = |text: &str| {
             gtk::Label::builder()
                 .label(text)
@@ -44,40 +96,19 @@ impl VidCutWindow {
             .vexpand(true)
             .child(&text)
             .build();
-        let example = label(hint);
+        let example = label(form.example);
         example.add_css_class("dim-label");
-        let steps = label(
-            "This is free. VidCut copies your text together with its help, and opens the \
-             Claude website in your web browser. There:\n\
-             1. Sign in if it asks. A free Claude account is enough.\n\
-             2. Click in the message box and press Ctrl+V to paste.\n\
-             3. Press Enter to send it.",
-        );
         // What happened after clicking the button.
         let result = label("");
         result.set_selectable(true);
         result.set_visible(false);
 
         let close = gtk::Button::with_label("Close");
-        let go = gtk::Button::with_label("Copy and open Claude");
+        let go = gtk::Button::with_label(form.button);
         go.add_css_class("suggested-action");
         go.set_sensitive(false);
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         buttons.set_halign(gtk::Align::End);
-        if kind == Kind::Feature {
-            let post = gtk::Button::with_label("Post a request…");
-            post.set_tooltip_text(Some(
-                "Opens VidCut's requests page on GitHub, to paste what Claude wrote \
-                 (needs a free GitHub account)",
-            ));
-            let r = result.clone();
-            post.connect_clicked(move |_| {
-                if let Err(e) = open(ask::REQUESTS_URL) {
-                    say(&r, &no_browser(&e, ask::REQUESTS_URL));
-                }
-            });
-            buttons.append(&post);
-        }
         buttons.append(&close);
         buttons.append(&go);
 
@@ -86,15 +117,15 @@ impl VidCutWindow {
         content.set_margin_bottom(18);
         content.set_margin_start(18);
         content.set_margin_end(18);
-        content.append(&label(about));
+        content.append(&label(form.about));
         content.append(&scroll);
         content.append(&example);
-        content.append(&steps);
+        content.append(&label(form.steps));
         content.append(&result);
         content.append(&buttons);
         // Not modal: it stays open next to the browser, with the steps in it.
         let dialog = gtk::Window::builder()
-            .title(title)
+            .title(form.title)
             .transient_for(&self.inner.window)
             .default_width(520)
             .child(&content)
@@ -111,18 +142,24 @@ impl VidCutWindow {
         let (g, t) = (go.clone(), typed.clone());
         text.buffer()
             .connect_changed(move |_| g.set_sensitive(!t().is_empty()));
-        let r = result.clone();
         go.connect_clicked(move |button| {
-            button.clipboard().set_text(&ask::message(kind, &typed()));
-            say(
-                &r,
-                &match open(ask::CLAUDE_URL) {
-                    Ok(()) => "✓ Copied. Now paste it into Claude with Ctrl+V. Keep VidCut open \
-                               until you have pasted it."
-                        .to_string(),
-                    Err(e) => format!("✓ Copied. {}", no_browser(&e, ask::CLAUDE_URL)),
-                },
-            );
+            let (copy, page, done) = (form.go)(&typed());
+            // Ctrl+V pastes the clipboard; a middle click pastes the primary
+            // selection, which is separate. Fill both.
+            button.clipboard().set_text(&copy);
+            button.primary_clipboard().set_text(&copy);
+            match open(&page) {
+                Ok(()) => result.set_label(done),
+                Err(e) => {
+                    // The page's plain address: the text is copied already.
+                    let address = page.split('?').next().unwrap_or(&page);
+                    result.set_label(&format!(
+                        "✓ Copied. VidCut could not open a web browser ({e}). Open one \
+                         yourself, go to {address} and paste it there."
+                    ));
+                }
+            }
+            result.set_visible(true);
         });
         let d = dialog.clone();
         close.connect_clicked(move |_| d.close());
@@ -154,13 +191,4 @@ impl VidCutWindow {
 
 fn open(url: &str) -> Result<(), glib::Error> {
     gio::AppInfo::launch_default_for_uri(url, None::<&gio::AppLaunchContext>)
-}
-
-fn no_browser(error: &glib::Error, url: &str) -> String {
-    format!("VidCut could not open a web browser ({error}). Open one yourself and go to {url}")
-}
-
-fn say(label: &gtk::Label, text: &str) {
-    label.set_label(text);
-    label.set_visible(true);
 }
