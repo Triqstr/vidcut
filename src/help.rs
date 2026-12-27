@@ -261,7 +261,10 @@ Choose <b>Menu ▸ Lower music under speech…</b> again. Move the slider, or cl
 7. Click <b>Add title</b>.
 
 <b>Letters that rotate</b>
-Pick <b>Rotating letters</b> in the effect list. The letters spin into place one after the other, wait so the words can be read, then spin away. For a longer pause, raise <b>Seconds</b>. With many words in a short time the letters spin faster, to leave more time for reading.
+Two effects in the list turn the letters one after the other, wait so the words can be read, then turn them away again:
+• <b>Rotating letters</b> spin flat, like a wheel.
+• <b>Revolving letters</b> turn around like a revolving door, so you see their backs for a moment.
+For a longer pause, raise <b>Seconds</b>. With many words in a short time the letters turn faster, to leave more time for reading.
 
 <b>Put it somewhere else later</b>
 • Drag the title on the video, while the red line is inside its time. Or double-click it and drag it on the small picture. It catches on the middle of the picture, where a blue line shows.

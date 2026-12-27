@@ -112,6 +112,7 @@ pub enum Effect {
     Typewriter,
     DropLetters,
     SpinLetters,
+    DoorLetters,
     Words,
     Pop,
     Slide,
@@ -124,9 +125,10 @@ pub enum Effect {
 }
 
 impl Effect {
-    pub const ALL: [Effect; 14] = [
+    pub const ALL: [Effect; 15] = [
         Effect::DropLetters,
         Effect::SpinLetters,
+        Effect::DoorLetters,
         Effect::Typewriter,
         Effect::Pop,
         Effect::Words,
@@ -152,6 +154,10 @@ impl Effect {
                 "Rotating letters",
                 "Letters spin in, wait to be read, spin away.",
             ),
+            Effect::DoorLetters => (
+                "Revolving letters",
+                "Letters turn around like a revolving door.",
+            ),
             Effect::Words => ("Word by word", "Each word pops in after the one before."),
             Effect::Pop => ("Pop", "Springs up from nothing to full size."),
             Effect::Slide => (
@@ -172,11 +178,11 @@ impl Effect {
 /// there is always a moment to read it.
 fn in_time(effect: Effect, letters: usize, words: usize, dur: f64) -> f64 {
     let n = letters.max(1) as f64;
-    if effect == Effect::SpinLetters {
+    if matches!(effect, Effect::SpinLetters | Effect::DoorLetters) {
         return spin_time(n, words, dur);
     }
     let natural = match effect {
-        Effect::Plain | Effect::Credits | Effect::SpinLetters => 0.0,
+        Effect::Plain | Effect::Credits | Effect::SpinLetters | Effect::DoorLetters => 0.0,
         Effect::Fade => 0.8,
         Effect::Typewriter => 0.08 * n,
         Effect::DropLetters => 0.06 * (n - 1.0) + 0.7,
@@ -190,7 +196,7 @@ fn in_time(effect: Effect, letters: usize, words: usize, dur: f64) -> f64 {
     natural.min(dur * 0.6)
 }
 
-/// Seconds rotating letters take to arrive, and again to leave. The pause to
+/// Seconds rotating and revolving letters take to arrive, and again to leave. The pause to
 /// read them comes first: with many words in a short time they spin faster.
 fn spin_time(letters: f64, words: usize, dur: f64) -> f64 {
     let read = 0.6 + 0.3 * words as f64;
@@ -204,7 +210,7 @@ const SPIN: f64 = 0.9;
 /// Seconds the title takes to leave.
 fn out_time(effect: Effect, letters: usize, words: usize, dur: f64) -> f64 {
     match effect {
-        Effect::SpinLetters => in_time(effect, letters, words, dur),
+        Effect::SpinLetters | Effect::DoorLetters => in_time(effect, letters, words, dur),
         Effect::Plain | Effect::Credits => 0.0,
         Effect::Slide => 0.6f64.min(dur * 0.25),
         _ => 0.5f64.min(dur * 0.25),
@@ -246,6 +252,22 @@ struct Pose {
     alpha: f64,
     /// Turned clockwise, in full circles.
     turn: f64,
+    /// Turned like a revolving door, in full circles: seen from the side at a
+    /// quarter, from behind at a half.
+    door: f64,
+}
+
+impl Pose {
+    /// How wide a letter turned like a door looks: 1 from the front, -1
+    /// (mirrored) from behind. Never quite 0, which can't be drawn.
+    fn width(&self) -> f64 {
+        let c = (self.door * std::f64::consts::TAU).cos();
+        if self.door == 0.0 {
+            1.0
+        } else {
+            c.abs().max(0.02).copysign(c)
+        }
+    }
 }
 
 const REST: Pose = Pose {
@@ -254,6 +276,7 @@ const REST: Pose = Pose {
     scale: 1.0,
     alpha: 1.0,
     turn: 0.0,
+    door: 0.0,
 };
 
 /// Where a letter is among the others.
@@ -316,6 +339,23 @@ fn letter_pose(effect: Effect, t: f64, dur: f64, p: Place) -> Pose {
                 ..REST
             }
         }
+        Effect::DoorLetters => {
+            // From the side, round past its back to the front; then on round
+            // the same way until it is seen from the side again.
+            let leave = out_time(effect, p.letters, p.words, dur);
+            let each = if p.letters > 1 {
+                SPIN.min(arrive * 0.6)
+            } else {
+                SPIN
+            };
+            let u = turn(p.letter, p.letters, each).clamp(0.0, 1.0);
+            let o = turn_at(t - (dur - leave), p.letter, p.letters, each).clamp(0.0, 1.0);
+            Pose {
+                alpha: (u > 0.0 && o < 1.0) as u8 as f64,
+                door: 0.75 * (o * o - (1.0 - u).powi(2)),
+                ..REST
+            }
+        }
         Effect::Words => {
             let u = turn(p.word, p.words, 0.4);
             Pose {
@@ -353,7 +393,7 @@ fn whole_pose(effect: Effect, t: f64, dur: f64, letters: usize, words: usize) ->
             pose.alpha = pose.alpha.min(u.clamp(0.0, 1.0));
         }
         // Each letter leaves by itself.
-        Effect::SpinLetters => pose.alpha = 1.0,
+        Effect::SpinLetters | Effect::DoorLetters => pose.alpha = 1.0,
         Effect::Pop => {
             pose.scale = spring(u).max(0.0) * (1.0 - o * o);
             pose.alpha = pose.alpha.min((u * 4.0).clamp(0.0, 1.0));
@@ -658,7 +698,7 @@ pub fn draw(cr: &cairo::Context, title: &Title, w: f64, h: f64, t: Ns) -> Result
     exact(&one);
 
     // Runs `paint` for each letter, with (0, 0) at its left end on the line.
-    let each = |paint: &dyn Fn(&Letter, f64) -> Result<(), cairo::Error>| {
+    let each = |paint: &dyn Fn(&Pose) -> Result<(), cairo::Error>| {
         for l in &letters {
             let p = letter_pose(title.effect, t, dur, l.place);
             if p.alpha <= 0.0 {
@@ -668,13 +708,13 @@ pub fn draw(cr: &cairo::Context, title: &Title, w: f64, h: f64, t: Ns) -> Result
             // Letters grow from their middle, about a third of a line up.
             let up = line * 0.35;
             cr.translate(l.x - shift + l.w / 2.0, l.base - up + p.dy * line);
-            cr.scale(p.scale, p.scale);
+            cr.scale(p.scale * p.width(), p.scale);
             if p.turn != 0.0 {
                 cr.rotate(p.turn * std::f64::consts::TAU);
             }
             cr.translate(-l.w / 2.0, up);
             one.set_text(&l.text);
-            paint(l, p.alpha)?;
+            paint(&p)?;
             cr.restore()?;
         }
         Ok::<(), cairo::Error>(())
@@ -693,13 +733,13 @@ pub fn draw(cr: &cairo::Context, title: &Title, w: f64, h: f64, t: Ns) -> Result
     // Everything behind the letters first, so no letter's edge covers the
     // letter beside it.
     if title.edge {
-        each(&|_, a| {
+        each(&|p| {
             cr.translate(line * 0.035, line * 0.045);
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.45 * a);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.45 * p.alpha);
             outline(line * 0.1)
         })?;
-        each(&|_, a| {
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.9 * a);
+        each(&|p| {
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.9 * p.alpha);
             outline(line * 0.075)
         })?;
     }
@@ -744,9 +784,11 @@ pub fn draw(cr: &cairo::Context, title: &Title, w: f64, h: f64, t: Ns) -> Result
         // Fixed to the title here, before each letter's own movement.
         cr.set_source(g)?;
     }
-    each(&|_, a| {
+    each(&|p| {
         if across.is_none() {
-            cr.set_source_rgba(fill.0, fill.1, fill.2, a);
+            // Letters turned away from the front catch less light.
+            let fill = mix((0.0, 0.0, 0.0), fill, 0.5 + 0.5 * p.width().abs());
+            cr.set_source_rgba(fill.0, fill.1, fill.2, p.alpha);
         }
         cr.move_to(0.0, -base_line());
         pangocairo::functions::show_layout(cr, &one);
@@ -896,29 +938,41 @@ mod tests {
     }
 
     #[test]
-    fn rotating_letters_wait_upright_to_be_read() {
+    fn turning_letters_wait_to_be_read() {
         let place = |letter, letters, words| Place {
             letter,
             letters,
             word: 0,
             words,
         };
-        let e = Effect::SpinLetters;
-        // Letters, words, seconds shown, and the least seconds of pause.
-        for (n, words, dur, pause) in [(13, 3, 4.0, 1.5), (60, 11, 8.0, 3.8), (5, 1, 2.0, 0.8)] {
-            let still = |t: f64| (0..n).all(|i| letter_pose(e, t, dur, place(i, n, words)) == REST);
-            let steps = (dur * 100.0) as usize;
-            let waits = (0..steps).filter(|&i| still(i as f64 / 100.0)).count() as f64 / 100.0;
-            assert!(waits >= pause, "{n} letters in {dur} s wait only {waits} s");
-            // They turn on the way in, and the first one leaves first.
-            assert!(letter_pose(e, 0.1, dur, place(0, n, words)).turn < -0.1);
-            let late = |i| letter_pose(e, dur - 0.25, dur, place(i, n, words)).turn;
-            assert!(late(0) > 0.1 && late(0) > late(n - 1));
+        for e in [Effect::SpinLetters, Effect::DoorLetters] {
+            // Letters, words, seconds shown, and the least seconds of pause.
+            for (n, words, dur, pause) in [(13, 3, 4.0, 1.5), (60, 11, 8.0, 3.8), (5, 1, 2.0, 0.8)]
+            {
+                let pose = |t: f64, i| letter_pose(e, t, dur, place(i, n, words));
+                let still = |t: f64| (0..n).all(|i| pose(t, i) == REST);
+                let steps = (dur * 100.0) as usize;
+                let waits = (0..steps).filter(|&i| still(i as f64 / 100.0)).count();
+                let waits = waits as f64 / 100.0;
+                assert!(
+                    waits >= pause,
+                    "{e:?}: {n} letters in {dur} s wait only {waits} s"
+                );
+                // They turn on the way in, and the first one leaves first.
+                let turned = |t, i| pose(t, i).turn + pose(t, i).door;
+                assert!(turned(0.1, 0) < -0.1, "{e:?}");
+                let late = dur - 0.25;
+                assert!(turned(late, 0) > 0.1, "{e:?}");
+                assert!(turned(late, 0) > turned(late, n - 1), "{e:?}");
+            }
+            // While they wait they look like any other title.
+            let shot = |e| pixels(&title(e), 320, 180, (0, 180), at(2.0)).unwrap();
+            assert!(shot(e) == shot(Effect::Plain), "{e:?}");
         }
-        // While they wait they look like any other title.
-        let (spin, plain) = (title(e), title(Effect::Plain));
-        let shot = |t: &Title| pixels(t, 320, 180, (0, 180), at(2.0)).unwrap();
-        assert!(shot(&spin) == shot(&plain));
+        // A door shows its back halfway round, and is thin from the side.
+        let door = |door| Pose { door, ..REST }.width();
+        assert_eq!((door(0.0), door(0.5)), (1.0, -1.0));
+        assert!(door(0.25).abs() < 0.03 && door(0.25) != 0.0);
     }
 
     #[test]
