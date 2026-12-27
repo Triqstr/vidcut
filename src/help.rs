@@ -64,7 +64,11 @@ Press Space, or click ▶. Playback keeps going after you cut, so you can listen
 
 <b>Zoom</b>
 • + zooms in, - zooms out, 0 fits the whole edit in the window. The three buttons at the right of the toolbar do the same.
-• Ctrl+mouse wheel zooms; the mouse wheel alone scrolls sideways.",
+• Ctrl+mouse wheel zooms; the mouse wheel alone scrolls sideways.
+
+<b>Scroll bar</b>
+When you are zoomed in, a scroll bar shows under the tracks. Drag it to see another part of your edit. The red line stays where it is. When everything fits in the window, the bar goes away.
+If you scroll away while the video plays, the timeline stays where you put it. It follows the red line again once the line comes into view, or when you move the line yourself.",
     },
     Topic {
         title: "Full screen preview",
@@ -266,7 +270,12 @@ Titles have their own track, above the Video track.
 • Drag a title along the track to move it. It catches on the red line and on the ends of clips.
 • Drag its right edge to make it show longer or shorter.
 • With a title selected, P moves it to the red line, and comma / period nudge it one frame.
-Titles may overlap: they are then drawn one above the other in the track, and all of them show.
+
+<b>Titles that overlap</b>
+Titles may show at the same time. Each then has its own row in the Titles track, with its words on it, and the track grows to fit them.
+• To pick one, click its row. The line at the bottom of the window says which title is selected, and a frame shows it on the picture.
+• On the picture, click a spot where titles lie on top of each other, then click again to pick the one underneath.
+• Then press Delete to remove it. Ctrl+Z brings it back.
 
 <b>Change or remove it</b>
 • Double-click a title (in the track or on the picture), or click it and choose <b>Menu ▸ Change title…</b>
@@ -466,6 +475,29 @@ If you are already up to date, VidCut says so. The version you have is shown at 
 • Updates are downloaded with <b>curl</b>. If VidCut says it is missing, run <b>sudo apt install curl</b>.",
     },
     Topic {
+        title: "Asking Claude",
+        actions: &["ask-claude", "request-feature"],
+        body: "Claude is an AI assistant on the web. It can explain how to do something in VidCut, or help you ask for a new feature. It costs nothing extra: a free Claude account is enough.
+
+<b>Ask how to do something</b>
+1. Choose <b>Help ▸ Ask Claude…</b>
+2. Type your question and click <b>Copy and open Claude</b> (or press Ctrl+Enter). VidCut copies your question together with these how-tos, and opens the Claude website in your web browser.
+3. Sign in if it asks.
+4. Click in the message box, press Ctrl+V to paste, then press Enter.
+
+Keep VidCut open until you have pasted. A long text can show up as a small box in the message instead of as words; that is fine.
+
+<b>Ask for a new feature</b>
+1. Choose <b>Help ▸ Request a feature…</b>
+2. Type your idea, click <b>Copy and open Claude</b> and paste it there the same way. If VidCut can already do it, Claude should tell you how. Otherwise it may ask you something, and then it writes a clear request.
+3. Copy that request. Back in VidCut, click <b>Post a request…</b> to open VidCut's page on GitHub, and paste it there. This needs a free GitHub account, and anyone can read what you post.
+This doesn't add the feature to VidCut: it goes to the people who make VidCut, and a new feature comes with an update.
+
+<b>Good to know</b>
+• VidCut itself sends nothing. Claude gets only what you paste: your text, VidCut's version number and these how-tos. Your videos and projects are not in it.
+• Claude can make mistakes. If a button or menu it names isn't there, look in these how-tos.",
+    },
+    Topic {
         title: "Using Help",
         actions: &["help", "donate"],
         body: "Press F1 or click <b>Help</b> at the top to open these how-tos. Pick a topic in the list on the left.
@@ -533,14 +565,20 @@ pub fn show(parent: &gtk::Window, topic: usize) {
     window.present();
 }
 
-/// The Help drop-down: one entry per topic.
+/// The Help drop-down: help from Claude, then one entry per topic.
 pub fn menu_button() -> gtk::MenuButton {
     let menu = gtk::gio::Menu::new();
+    let claude = gtk::gio::Menu::new();
+    claude.append(Some("Ask Claude…"), Some("vc.ask-claude"));
+    claude.append(Some("Request a feature…"), Some("vc.request-feature"));
+    menu.append_section(None, &claude);
+    let topics = gtk::gio::Menu::new();
     for (i, t) in TOPICS.iter().enumerate() {
         let item = gtk::gio::MenuItem::new(Some(t.title), None);
         item.set_action_and_target_value(Some("vc.help-topic"), Some(&(i as u32).to_variant()));
-        menu.append_item(&item);
+        topics.append_item(&item);
     }
+    menu.append_section(None, &topics);
     let popover = gtk::PopoverMenu::from_model(Some(&menu));
     gtk::MenuButton::builder()
         .label("Help")

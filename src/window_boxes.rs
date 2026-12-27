@@ -98,9 +98,8 @@ impl VidCutWindow {
         click.connect_released(move |_, n, x, y| {
             if let Some(this) = Self::from_weak(&w)
                 && n == 2
-                && this.title_at(x, y).is_some()
             {
-                this.edit_title();
+                this.title_double_click(x, y);
             }
         });
         area.add_controller(click);

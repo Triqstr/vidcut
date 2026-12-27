@@ -106,8 +106,15 @@ impl VidCutWindow {
             self.hide_note();
             inner.preview.set_cursor(None);
             inner.area.grab_focus();
-            self.keep_playhead_visible();
             inner.area.queue_draw();
+            // The timeline went back to its start while it was hidden. Once
+            // it has its size again, go to the red line.
+            let w = self.weak();
+            glib::timeout_add_local_once(Duration::from_millis(100), move || {
+                if let Some(this) = Self::from_weak(&w) {
+                    this.center_on_playhead();
+                }
+            });
         }
     }
 

@@ -34,6 +34,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | Move the red line 1 s / 1 frame | | Left, Right / Shift+Left, Shift+Right |
 | Start / end | | Home / End |
 | Zoom out / fit / in (Ctrl+wheel also zooms) | − ▢ + | - / 0 / + |
+| See another part when zoomed in | scroll bar under the tracks | mouse wheel |
 | Move clips along the timeline (snaps to the red line, marks and other clips' edges) | drag them | |
 | Move the selected clips so they start at the red line | To red line | P |
 | Nudge the selected clips one frame / one second (with nothing selected, these keys move the red line) | | , and . / Shift+, and Shift+. |
@@ -63,6 +64,8 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | If the box slips off: drag it back over the thing, then let it follow again from the red line | Menu ▸ Follow from here | Shift+C |
 | Make the selected box a circle or oval, or a normal box again | Menu ▸ Round box / normal box | |
 | How-tos for every feature | Help | F1 |
+| Ask Claude how to do something: VidCut copies your question with its how-tos and opens the Claude website, where you paste it (a free account is enough) | Help ▸ Ask Claude… | |
+| Get help writing down an idea for a new feature, to post on GitHub | Help ▸ Request a feature… | |
 | Check for a newer VidCut and install it | Settings ▸ Check for updates… | |
 | Clear selection and marks | | Esc |
 
@@ -88,7 +91,7 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 
 Install the package; apt pulls in everything it needs:
 
-    sudo apt install ./vidcut_0.19.1_amd64.deb
+    sudo apt install ./vidcut_0.20.0_amd64.deb
 
 VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 
@@ -133,7 +136,7 @@ VidCut is in **alpha**. That means:
 - The features listed above work, but only a few people (mostly the author)
   have used it, so there are probably bugs no one has found yet.
 - New features are added often, and things may still change.
-- Version numbers start with **0** (for example 0.19.1) until VidCut reaches
+- Version numbers start with **0** (for example 0.20.0) until VidCut reaches
   1.0. Before 1.0, an update may change how things work.
 
 Goals before 1.0:

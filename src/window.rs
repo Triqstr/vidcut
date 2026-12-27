@@ -9,11 +9,14 @@ use ges::prelude::*;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
+use crate::ask::Kind;
 use crate::engine::{self, Engine};
 use crate::model::{EditResult, Lane, MAX_SPEED, MIN_SPEED, Model, Ns, SECOND, Side, format_time};
 use crate::timeline_view::{self as tv, Hit, ViewState};
 use crate::volume;
 
+#[path = "window_ask.rs"]
+mod ask_window;
 #[path = "window_boxes.rs"]
 mod boxes;
 #[path = "window_crop.rs"]
@@ -41,6 +44,8 @@ pub(crate) use track_window::BoxDraw;
 const CSS: &str = "
 .preview { background-color: black; }
 .status { padding: 2px 8px; }
+/* The timeline's scroll bar: big enough to grab easily. */
+scrollbar.timeline slider { min-height: 12px; min-width: 48px; }
 /* Without a compositor, GTK keeps a frame around a full screen window. */
 window.fullscreen { background-color: black; border: none; padding: 0; box-shadow: none; }
 .full-note {
@@ -90,6 +95,8 @@ struct Inner {
     /// Where the mouse was last seen over the preview.
     pointer: Cell<(f64, f64)>,
     scroller: gtk::ScrolledWindow,
+    /// Shows only when the timeline is wider than the window.
+    scroll_bar: gtk::Scrollbar,
     status: gtk::Label,
     playing: Cell<bool>,
     /// The pipeline has been started (it stays stopped while the project is empty).
@@ -196,6 +203,8 @@ pub(crate) const ACTIONS: &[(&str, &[&str], Handler)] = &[
     ("crop", &["z"], |w| w.choose_crop()),
     ("freeze", &["h"], |w| w.freeze_frame()),
     ("transition-length", &[], |w| w.choose_transition_length()),
+    ("ask-claude", &[], |w| w.ask_claude(Kind::Help)),
+    ("request-feature", &[], |w| w.ask_claude(Kind::Feature)),
     ("help", &["F1"], |w| {
         crate::help::show(w.inner.window.upcast_ref(), 0)
     }),
@@ -368,15 +377,26 @@ impl VidCutWindow {
 
         // Timeline.
         let area = gtk::DrawingArea::new();
-        area.set_content_height(tv::height());
+        area.set_content_height(tv::height(tv::TITLES_H));
         area.set_content_width(800);
         area.set_focusable(true);
         let scroller = gtk::ScrolledWindow::builder()
             .child(&area)
-            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .hscrollbar_policy(gtk::PolicyType::External)
             .vscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_height(tv::height())
+            .min_content_height(tv::height(tv::TITLES_H))
             .build();
+        // A scroll bar of its own under the tracks. The built-in one fades
+        // away, or covers the lowest track.
+        let scroll_bar = gtk::Scrollbar::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .adjustment(&scroller.hadjustment())
+            .css_classes(["timeline"])
+            .visible(false)
+            .build();
+        let timeline = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        timeline.append(&scroller);
+        timeline.append(&scroll_bar);
 
         let status = gtk::Label::builder()
             .label(HINT)
@@ -407,7 +427,7 @@ impl VidCutWindow {
             .propagate_natural_height(true)
             .build();
         content.append(&bar_scroll);
-        content.append(&scroller);
+        content.append(&timeline);
         content.append(&status);
 
         let window = gtk::ApplicationWindow::builder()
@@ -422,7 +442,7 @@ impl VidCutWindow {
         let editing_tools = vec![
             header.upcast(),
             bar_scroll.upcast(),
-            scroller.clone().upcast(),
+            timeline.upcast(),
             status.clone().upcast(),
         ];
         let this = VidCutWindow {
@@ -445,6 +465,7 @@ impl VidCutWindow {
                 note_count: Cell::new(0),
                 pointer: Cell::new((0.0, 0.0)),
                 scroller,
+                scroll_bar,
                 status,
                 playing: Cell::new(false),
                 started: Cell::new(false),
@@ -569,6 +590,21 @@ impl VidCutWindow {
                 if let Some(a) = area.upgrade() {
                     a.queue_draw();
                 }
+            });
+
+        // A wider or narrower window: the scroll bar may (no longer) be needed.
+        let w = self.weak();
+        inner
+            .scroller
+            .hadjustment()
+            .connect_page_size_notify(move |_| {
+                // Not in the middle of GTK's layout.
+                let w = w.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(this) = Self::from_weak(&w) {
+                        this.resize_timeline();
+                    }
+                });
             });
 
         // Clicks: select clips or empty space, or move the red line on the ruler.
@@ -715,7 +751,8 @@ impl VidCutWindow {
                 };
                 let delta = delta.max(-(first as i64));
                 // Sound on its own can go to the other sound track.
-                let track = tv::dragged_to(y, y + dy)
+                let titles_h = this.inner.view.borrow().titles_h;
+                let track = tv::dragged_to(titles_h, y, y + dy)
                     .filter(|_| this.inner.model.borrow().can_change_track(&ids));
                 {
                     let mut view = this.inner.view.borrow_mut();
@@ -1815,10 +1852,11 @@ impl VidCutWindow {
             }
             Hit::Title(id) => {
                 self.select_title(id);
-                self.set_status(
-                    "Title selected. Drag it to change when it shows, drag its right edge to \
-                     change how long, double-click it to change the text or effect.",
-                );
+                self.set_status(&format!(
+                    "Title {} selected. Delete removes it. Drag it to change when it shows, \
+                     drag its right edge to change how long, double-click it to change it.",
+                    self.selected_title_name()
+                ));
                 return;
             }
             Hit::Clip(id) => {
@@ -1898,6 +1936,7 @@ impl VidCutWindow {
             }
             if inner.pipeline.set_state(gst::State::Playing).is_ok() {
                 self.set_playing(true);
+                self.keep_playhead_visible();
             }
         }
     }
@@ -1923,7 +1962,10 @@ impl VidCutWindow {
             // Still restarting after an edit: go there once it is ready.
             inner.pending.set(Some((to, play)));
         } else if inner.started.get() {
-            if inner.settling.get() {
+            if inner.settling.get() || self.preview_busy() {
+                if !inner.settling.get() {
+                    self.start_settling();
+                }
                 // The preview is still busy with the last seek or edit (after
                 // a speed change this can take a moment). A seek now can fail
                 // without a word, and playback would then carry on from the
@@ -1953,6 +1995,18 @@ impl VidCutWindow {
     /// never comes (for example after a playback error), stop waiting after
     /// 2 seconds.
     fn start_settling(&self) {
+        self.settle_within(4);
+    }
+
+    /// Whether the preview is still working on its next picture.
+    fn preview_busy(&self) -> bool {
+        let (result, _, _) = self.inner.pipeline.state(gst::ClockTime::ZERO);
+        matches!(result, Ok(gst::StateChangeSuccess::Async))
+    }
+
+    /// See `start_settling`; `waits` is how many times more to wait another
+    /// 2 seconds while the preview is still busy.
+    fn settle_within(&self, waits: u32) {
         let inner = &self.inner;
         inner.settling.set(true);
         let n = inner.settle_count.get() + 1;
@@ -1963,7 +2017,12 @@ impl VidCutWindow {
                 && this.inner.settle_count.get() == n
                 && this.inner.settling.get()
             {
-                this.settled();
+                if this.preview_busy() && waits > 0 {
+                    // Slow, but getting there.
+                    this.settle_within(waits - 1);
+                } else {
+                    this.settled();
+                }
             }
         });
     }
@@ -1986,14 +2045,8 @@ impl VidCutWindow {
         let Some((t, play)) = inner.pending.take() else {
             return;
         };
-        let at = inner
-            .pipeline
-            .query_position::<gst::ClockTime>()
-            .map(|p| p.nseconds());
-        // Right after starting, the preview is already at the beginning.
-        if at != Some(t) {
-            self.seek(t);
-        }
+        // Even when it is there already: the picture may be from before an edit.
+        self.seek(t);
         if play {
             let _ = inner.pipeline.set_state(gst::State::Playing);
         }
@@ -2023,6 +2076,9 @@ impl VidCutWindow {
             return;
         };
         let pos = pos.nseconds().min(inner.model.borrow().duration());
+        // Follow the red line, unless you scrolled away from it to look at
+        // another part while it plays.
+        let follow = self.playhead_in_view();
         let changed = {
             let mut view = inner.view.borrow_mut();
             let changed = view.playhead != pos;
@@ -2031,7 +2087,9 @@ impl VidCutWindow {
         };
         if changed {
             self.show_time();
-            self.keep_playhead_visible();
+            if follow {
+                self.keep_playhead_visible();
+            }
             inner.area.queue_draw();
         }
     }
@@ -2051,6 +2109,9 @@ impl VidCutWindow {
     fn on_bus_message(&self, msg: &gst::Message) {
         use gst::MessageView;
         match msg.view() {
+            // Left over from before the last change: the preview is busy again.
+            // Moving it now would fail and leave the picture black.
+            MessageView::AsyncDone(_) if self.preview_busy() => {}
             MessageView::AsyncDone(_) => {
                 self.inner.settling.set(false);
                 self.go_to_pending();
@@ -2081,12 +2142,27 @@ impl VidCutWindow {
 
     fn resize_timeline(&self) {
         let inner = &self.inner;
-        let width = {
-            let view = inner.view.borrow();
-            let dur = inner.model.borrow().duration();
-            view.content_width(dur)
+        let (width, height) = {
+            let mut view = inner.view.borrow_mut();
+            let model = inner.model.borrow();
+            let page = inner.scroller.hadjustment().page_size();
+            if page > 1.0 {
+                view.visible_w = page;
+            }
+            // Overlapping titles make the Titles track higher.
+            view.titles_h = tv::titles_height(&model);
+            (
+                view.content_width(model.duration()),
+                tv::height(view.titles_h),
+            )
         };
         inner.area.set_content_width(width);
+        let shown = inner.view.borrow().visible_w;
+        inner.scroll_bar.set_visible(width as f64 > shown);
+        if inner.area.content_height() != height {
+            inner.area.set_content_height(height);
+            inner.scroller.set_min_content_height(height);
+        }
     }
 
     fn zoom(&self, factor: f64) {
@@ -2127,6 +2203,13 @@ impl VidCutWindow {
         let hadj = inner.scroller.hadjustment();
         glib::idle_add_local_once(move || hadj.set_value((x - w / 2.0).max(0.0)));
         inner.area.queue_draw();
+    }
+
+    fn playhead_in_view(&self) -> bool {
+        let inner = &self.inner;
+        let view = inner.view.borrow();
+        let hadj = inner.scroller.hadjustment();
+        view.in_view(view.x_of(view.playhead), hadj.value(), hadj.page_size())
     }
 
     fn keep_playhead_visible(&self) {

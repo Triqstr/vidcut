@@ -24,6 +24,26 @@ pub(crate) struct TitleDrag {
     from: Title,
     now: Title,
     resize: bool,
+    /// Where it was grabbed.
+    at: (f64, f64),
+    /// It was selected already: a plain click then picks the title under it.
+    again: bool,
+}
+
+/// Two clicks closer together than this can be a double-click.
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(450);
+
+/// A title's words in quotes, shortened, for messages.
+fn name(t: &Title) -> String {
+    let words = t.label();
+    if words.chars().count() > 30 {
+        format!(
+            "“{}…”",
+            words.chars().take(29).collect::<String>().trim_end()
+        )
+    } else {
+        format!("“{words}”")
+    }
 }
 
 /// Where a title goes when it is dragged by (dx, dy), as fractions of the
@@ -138,34 +158,81 @@ impl VidCutWindow {
         }
     }
 
-    /// The topmost title under (x, y) on the preview, and whether it is its
-    /// corner.
+    /// The title under (x, y) on the preview, and whether it is its corner:
+    /// the selected one if it is there, otherwise the topmost.
     pub(super) fn title_at(&self, x: f64, y: f64) -> Option<(Title, bool)> {
-        let area = &self.inner.box_area;
         let selected = self.inner.view.try_borrow().ok()?.title_sel;
+        let mut found = self.titles_under(x, y);
+        let i = found
+            .iter()
+            .position(|(t, _)| selected == Some(t.id))
+            .unwrap_or(0);
+        (i < found.len()).then(|| found.swap_remove(i))
+    }
+
+    /// Every title under (x, y) on the preview, topmost first.
+    fn titles_under(&self, x: f64, y: f64) -> Vec<(Title, bool)> {
+        let area = &self.inner.box_area;
+        let selected = self.inner.view.try_borrow().ok().and_then(|v| v.title_sel);
         self.titles_on_preview(area.width() as f64, area.height() as f64)
             .into_iter()
             .rev()
-            .find_map(|(t, a)| {
+            .filter_map(|(t, a)| {
                 let corner = selected == Some(t.id)
                     && (x - (a.x + a.w)).abs() <= CORNER
                     && (y - (a.y + a.h)).abs() <= CORNER;
                 let inside = x >= a.x && x <= a.x + a.w && y >= a.y && y <= a.y + a.h;
                 (inside || corner).then_some((t, corner))
             })
+            .collect()
+    }
+
+    /// The selected title's words in quotes, shortened, for messages.
+    pub(super) fn selected_title_name(&self) -> String {
+        self.selected_title().map_or(String::new(), |t| name(&t))
+    }
+
+    /// Double-click on the picture: change the title there. When its first
+    /// click moved on to the title underneath, the one before it is meant.
+    pub(super) fn title_double_click(&self, x: f64, y: f64) {
+        if self.title_at(x, y).is_none() {
+            return;
+        }
+        let before = self.inner.view.borrow_mut().title_before.take();
+        if let Some(id) = before
+            && self.inner.model.borrow().title(id).is_some()
+        {
+            self.select_title(id);
+        }
+        self.edit_title();
     }
 
     /// Returns false when there is no title at (x, y).
     pub(super) fn title_drag_begin(&self, x: f64, y: f64) -> bool {
         let hit = self.title_at(x, y);
         let found = hit.is_some();
+        let under = self.titles_under(x, y).len();
         {
             let mut view = self.inner.view.borrow_mut();
+            let now = std::time::Instant::now();
+            let quick = view
+                .title_click
+                .replace(now)
+                .is_some_and(|t| now - t < DOUBLE_CLICK);
+            if !quick {
+                view.title_before = None;
+            }
+            let again = !quick
+                && hit
+                    .as_ref()
+                    .is_some_and(|(t, _)| view.title_sel == Some(t.id));
             view.title_sel = hit.as_ref().map(|(t, _)| t.id);
             view.title_drag = hit.map(|(t, resize)| TitleDrag {
                 from: t.clone(),
                 now: t,
                 resize,
+                at: (x, y),
+                again,
             });
             if found {
                 view.box_sel = None;
@@ -174,10 +241,16 @@ impl VidCutWindow {
             }
         }
         if found {
-            self.set_status(
-                "Title selected. Drag it to place it, drag its corner to change its size, \
-                 double-click it to change the text or effect.",
-            );
+            let more = if under > 1 {
+                " Click again for the title underneath."
+            } else {
+                ""
+            };
+            self.set_status(&format!(
+                "Title {} selected.{more} Delete removes it. Drag it to place it, drag its \
+                 corner to change its size, double-click it to change it.",
+                self.selected_title_name()
+            ));
         }
         found
     }
@@ -190,6 +263,10 @@ impl VidCutWindow {
         let (Some(drag), Some((_, _, w, h))) = (view.title_drag.as_mut(), rect) else {
             return false;
         };
+        // Ignore tiny wobbles of a plain click.
+        if drag.now == drag.from && dx.hypot(dy) < 3.0 {
+            return true;
+        }
         let from = &drag.from;
         if drag.resize {
             // The corner follows the pointer: the text grows from its middle.
@@ -216,6 +293,21 @@ impl VidCutWindow {
                     (t.x, t.y, t.size) = (now.x, now.y, now.size);
                 })
             });
+        } else if drag.again && !drag.resize {
+            // A plain click on the selected title: take the one under it.
+            let under = self.titles_under(drag.at.0, drag.at.1);
+            let here = under.iter().position(|(t, _)| t.id == drag.now.id);
+            if let Some(i) = here
+                && under.len() > 1
+            {
+                let next = under[(i + 1) % under.len()].0.id;
+                self.select_title(next);
+                self.inner.view.borrow_mut().title_before = Some(drag.now.id);
+                self.set_status(&format!(
+                    "Title {} selected. Click again for the next one here. Delete removes it.",
+                    self.selected_title_name()
+                ));
+            }
         }
         self.inner.box_area.queue_draw();
         true
@@ -297,7 +389,10 @@ impl VidCutWindow {
             self.set_status("Click a title first, in the Titles track or on the picture.");
             return;
         };
-        self.run_edit("Title deleted.", |m, _| m.delete_title(t.id));
+        self.run_edit(
+            &format!("Title {} deleted. Ctrl+Z brings it back.", name(&t)),
+            |m, _| m.delete_title(t.id),
+        );
     }
 
     /// Nudges the selected title; false when no title is selected.

@@ -14,16 +14,22 @@ use crate::volume::{Waveform, block_index as peak_index, db_label};
 pub const LABEL_W: f64 = 72.0;
 pub const RULER_H: f64 = 24.0;
 pub const LANE_H: f64 = 54.0;
-/// The Titles track, above the others.
+/// The Titles track, above the others, when no titles overlap.
 pub const TITLES_H: f64 = 34.0;
-const LANES_TOP: f64 = RULER_H + TITLES_H;
+/// Overlapping titles get a row each, high enough to read and click. The
+/// track grows for them, up to this many rows; then the rows get thinner.
+const TITLE_ROW_H: f64 = 26.0;
+const TITLE_ROWS: usize = 6;
 const PAD: f64 = 4.0;
 
 pub const MIN_PPS: f64 = 0.5;
 pub const MAX_PPS: f64 = 600.0;
+/// Space after the end when the whole edit is fitted in the window.
+const END_ROOM: f64 = 40.0;
 
-pub fn height() -> i32 {
-    (LANES_TOP + LANE_H * Lane::ALL.len() as f64 + PAD) as i32
+/// Height of the whole timeline, with a Titles track of `titles_h`.
+pub fn height(titles_h: f64) -> i32 {
+    (RULER_H + titles_h + LANE_H * Lane::ALL.len() as f64 + PAD) as i32
 }
 
 /// What the timeline shows besides the clips themselves.
@@ -50,6 +56,12 @@ pub struct ViewState {
     pub box_draw: Option<crate::window::BoxDraw>,
     /// Title selected, and one being dragged on the picture.
     pub title_sel: Option<u64>,
+    /// Height of the Titles track (see `titles_height`).
+    pub titles_h: f64,
+    /// Clicks on titles on the picture: when the last one was, and the title
+    /// that was selected before it picked the one underneath.
+    pub title_click: Option<std::time::Instant>,
+    pub title_before: Option<u64>,
     pub title_drag: Option<crate::window::TitleDrag>,
     /// A title being dragged along the timeline: (id, how far so far), or by
     /// its right edge: (id, new length).
@@ -82,6 +94,9 @@ impl Default for ViewState {
             box_drag: None,
             box_draw: None,
             title_sel: None,
+            titles_h: TITLES_H,
+            title_click: None,
+            title_before: None,
             title_drag: None,
             title_moving: None,
             title_resize: None,
@@ -102,8 +117,23 @@ impl ViewState {
         ((x - LABEL_W).max(0.0) / self.pps * SECOND as f64) as Ns
     }
 
+    /// How wide the timeline is drawn. When the whole edit fits in the window
+    /// there is nothing to scroll to, so no scroll bar; otherwise there is some
+    /// room after the end.
     pub fn content_width(&self, duration: Ns) -> i32 {
-        (self.x_of(duration) + 200.0) as i32
+        let end = self.x_of(duration);
+        let fitted = (end + END_ROOM).floor();
+        if fitted <= self.visible_w {
+            fitted as i32
+        } else {
+            (end + 200.0) as i32
+        }
+    }
+
+    /// Is `x` on the part of the timeline that shows, when it is scrolled to
+    /// `left` and `width` wide? The lane names cover the left edge.
+    pub fn in_view(&self, x: f64, left: f64, width: f64) -> bool {
+        x >= left + LABEL_W && x <= left + width
     }
 
     /// Zoom so `duration` fills the visible width.
@@ -112,7 +142,7 @@ impl ViewState {
             return;
         }
         let secs = duration as f64 / SECOND as f64;
-        self.pps = ((self.visible_w - LABEL_W - 40.0) / secs).clamp(MIN_PPS, MAX_PPS);
+        self.pps = ((self.visible_w - LABEL_W - END_ROOM) / secs).clamp(MIN_PPS, MAX_PPS);
     }
 
     /// The marked range, start first, if both ends are set.
@@ -124,24 +154,25 @@ impl ViewState {
     }
 }
 
-fn lane_top(lane: Lane) -> f64 {
+fn lane_top(titles_h: f64, lane: Lane) -> f64 {
     let i = Lane::ALL.iter().position(|&l| l == lane).unwrap_or(0);
-    LANES_TOP + LANE_H * i as f64
+    RULER_H + titles_h + LANE_H * i as f64
 }
 
-pub fn lane_at(y: f64) -> Option<Lane> {
-    if y < LANES_TOP {
+pub fn lane_at(titles_h: f64, y: f64) -> Option<Lane> {
+    let top = RULER_H + titles_h;
+    if y < top {
         return None;
     }
-    Lane::ALL.get(((y - LANES_TOP) / LANE_H) as usize).copied()
+    Lane::ALL.get(((y - top) / LANE_H) as usize).copied()
 }
 
 /// The track sound goes to when dragged from `from` to height `to`: None
 /// while it stays on its own. Anywhere above the MP3 track means Audio, so
 /// it doesn't have to be dropped precisely.
-pub fn dragged_to(from: f64, to: f64) -> Option<Lane> {
+pub fn dragged_to(titles_h: f64, from: f64, to: f64) -> Option<Lane> {
     let track = |y: f64| {
-        if y < lane_top(Lane::Music) {
+        if y < lane_top(titles_h, Lane::Music) {
             Lane::Audio
         } else {
             Lane::Music
@@ -159,9 +190,9 @@ pub enum Hit {
     Nothing,
 }
 
-/// Where each title is drawn in the Titles track: (id, top, height). Titles
-/// that show at the same time share the height.
-fn title_rows(model: &Model) -> Vec<(u64, f64, f64)> {
+/// The row each title has in the Titles track, and how many rows there are.
+/// Titles that show at the same time are in different rows.
+fn title_places(model: &Model) -> (Vec<(u64, usize)>, usize) {
     let mut titles: Vec<_> = model.titles().iter().collect();
     titles.sort_by_key(|t| (t.start, t.id));
     let mut ends: Vec<Ns> = Vec::new(); // where each row is free again
@@ -177,7 +208,21 @@ fn title_rows(model: &Model) -> Vec<(u64, f64, f64)> {
         ends[row] = t.end();
         rows.push((t.id, row));
     }
-    let h = (TITLES_H - PAD) / ends.len().max(1) as f64;
+    (rows, ends.len())
+}
+
+/// How high the Titles track must be for the titles there are.
+pub fn titles_height(model: &Model) -> f64 {
+    match title_places(model).1 {
+        0 | 1 => TITLES_H,
+        n => PAD + TITLE_ROW_H * n.min(TITLE_ROWS) as f64,
+    }
+}
+
+/// Where each title is drawn in the Titles track: (id, top, height).
+fn title_rows(model: &Model) -> Vec<(u64, f64, f64)> {
+    let (rows, n) = title_places(model);
+    let h = (titles_height(model) - PAD) / n.max(1) as f64;
     rows.into_iter()
         .map(|(id, r)| (id, RULER_H + PAD / 2.0 + h * r as f64, h))
         .collect()
@@ -204,7 +249,7 @@ pub fn title_at(model: &Model, view: &ViewState, x: f64, y: f64) -> Option<(u64,
 /// The picture or freeze frame whose right edge is under (x, y), if any. Dragging that
 /// edge changes how long the picture shows.
 pub fn image_edge_at(model: &Model, view: &ViewState, x: f64, y: f64) -> Option<u64> {
-    if lane_at(y) != Some(Lane::Video) || x < view.scroll_x + LABEL_W {
+    if lane_at(view.titles_h, y) != Some(Lane::Video) || x < view.scroll_x + LABEL_W {
         return None;
     }
     model
@@ -294,7 +339,7 @@ fn fade_marks(clip: &Clip, pps: f64, x0: f64, x1: f64) -> Vec<FadeMark> {
 /// The transition at (x, y): its clip, which end, and whether this is its
 /// handle, which changes its length when dragged.
 pub fn fade_at(model: &Model, view: &ViewState, x: f64, y: f64) -> Option<(u64, Side, bool)> {
-    let lane = lane_at(y)?;
+    let lane = lane_at(view.titles_h, y)?;
     if x < view.scroll_x + LABEL_W {
         return None;
     }
@@ -371,7 +416,7 @@ pub fn hit(model: &Model, view: &ViewState, x: f64, y: f64) -> Hit {
     if let Some((id, _)) = title_at(model, view, x, y) {
         return Hit::Title(id);
     }
-    let Some(lane) = lane_at(y) else {
+    let Some(lane) = lane_at(view.titles_h, y) else {
         return Hit::Nothing;
     };
     match model
@@ -429,7 +474,7 @@ pub fn draw(cr: &cairo::Context, width: f64, height: f64, model: &Model, v: &Vie
     cr.paint().ok();
     for (i, &lane) in Lane::ALL.iter().enumerate() {
         rgb(cr, if i % 2 == 0 { 0x333333 } else { 0x303030 }, 1.0);
-        cr.rectangle(0.0, lane_top(lane), width, LANE_H);
+        cr.rectangle(0.0, lane_top(v.titles_h, lane), width, LANE_H);
         cr.fill().ok();
     }
 
@@ -478,7 +523,7 @@ pub fn draw(cr: &cairo::Context, width: f64, height: f64, model: &Model, v: &Vie
 
     // Selected empty space.
     if let Some((lane, a, b)) = v.gap {
-        let y = lane_top(lane) + PAD;
+        let y = lane_top(v.titles_h, lane) + PAD;
         rgb(cr, 0xf0a030, 0.35);
         cr.rectangle(v.x_of(a), y, v.x_of(b) - v.x_of(a), LANE_H - 2.0 * PAD);
         cr.fill().ok();
@@ -535,17 +580,22 @@ pub fn draw(cr: &cairo::Context, width: f64, height: f64, model: &Model, v: &Vie
     cr.set_font_size(12.0);
     for &lane in &Lane::ALL {
         rgb(cr, lane_color(lane), 1.0);
-        cr.rectangle(left, lane_top(lane) + PAD, 4.0, LANE_H - 2.0 * PAD);
+        cr.rectangle(
+            left,
+            lane_top(v.titles_h, lane) + PAD,
+            4.0,
+            LANE_H - 2.0 * PAD,
+        );
         cr.fill().ok();
         rgb(cr, 0xdddddd, 1.0);
-        cr.move_to(left + 12.0, lane_top(lane) + LANE_H / 2.0 + 4.0);
+        cr.move_to(left + 12.0, lane_top(v.titles_h, lane) + LANE_H / 2.0 + 4.0);
         cr.show_text(lane.name()).ok();
     }
     rgb(cr, TITLE_COLOR, 1.0);
-    cr.rectangle(left, RULER_H + PAD / 2.0, 4.0, TITLES_H - PAD);
+    cr.rectangle(left, RULER_H + PAD / 2.0, 4.0, v.titles_h - PAD);
     cr.fill().ok();
     rgb(cr, 0xdddddd, 1.0);
-    cr.move_to(left + 12.0, RULER_H + TITLES_H / 2.0 + 4.0);
+    cr.move_to(left + 12.0, RULER_H + v.titles_h / 2.0 + 4.0);
     cr.show_text("Titles").ok();
     rgb(cr, 0x1f1f1f, 1.0);
     cr.rectangle(left, 0.0, LABEL_W, RULER_H);
@@ -648,7 +698,7 @@ fn draw_clip(
     if x1 < left || x0 > right {
         return;
     }
-    let y = lane_top(lane) + PAD;
+    let y = lane_top(v.titles_h, lane) + PAD;
     let h = LANE_H - 2.0 * PAD;
     let w = (x1 - x0 - 1.0).max(1.0);
     let selected = v.selection.contains(&clip.id);
@@ -831,7 +881,7 @@ mod tests {
             ..Default::default()
         };
         let id = m.clips()[0].id;
-        let lane_y = |l| lane_top(l) + LANE_H / 2.0;
+        let lane_y = |l| lane_top(TITLES_H, l) + LANE_H / 2.0;
         assert_eq!(hit(&m, &v, LABEL_W + 50.0, 5.0), Hit::Ruler(5 * SECOND));
         assert_eq!(
             hit(&m, &v, LABEL_W + 50.0, lane_y(Lane::Video)),
@@ -867,11 +917,32 @@ mod tests {
         assert_eq!(hit(&m, &v, LABEL_W + 20.0, y), Hit::Title(a));
         assert_eq!(hit(&m, &v, LABEL_W + 60.0, y), Hit::Nothing);
         assert_eq!(title_at(&m, &v, LABEL_W + 38.0, y), Some((a, true)));
-        // One that overlaps goes below it, each half as high.
+        // One that overlaps goes below it, and the track grows, so that both
+        // are easy to read and click.
         let b = m.add_title(title(2)).unwrap();
         let x = LABEL_W + 25.0;
-        assert_eq!(hit(&m, &v, x, RULER_H + 6.0), Hit::Title(a));
-        assert_eq!(hit(&m, &v, x, RULER_H + TITLES_H - 6.0), Hit::Title(b));
+        let v = ViewState {
+            titles_h: titles_height(&m),
+            ..v
+        };
+        assert!(title_rows(&m).iter().all(|r| r.2 >= 24.0));
+        assert_eq!(hit(&m, &v, x, RULER_H + 10.0), Hit::Title(a));
+        assert_eq!(hit(&m, &v, x, RULER_H + 40.0), Hit::Title(b));
+        // The other tracks are lower now.
+        let video = lane_top(v.titles_h, Lane::Video) + 20.0;
+        assert_eq!(hit(&m, &v, x, video), Hit::Clip(m.clips()[0].id));
+        // Many at once still stay inside the track.
+        for _ in 0..10 {
+            m.add_title(title(2)).unwrap();
+        }
+        let bottom = RULER_H + titles_height(&m);
+        assert!(title_rows(&m).iter().all(|r| r.1 + r.2 <= bottom));
+        // Back to normal when they no longer overlap.
+        while m.titles().len() > 1 {
+            let id = m.titles()[1].id;
+            m.delete_title(id).unwrap();
+        }
+        assert_eq!(titles_height(&m), TITLES_H);
     }
 
     #[test]
@@ -886,6 +957,33 @@ mod tests {
         assert_eq!(v.t_of(0.0), 0);
         assert_eq!(ruler_step(10.0), 10.0);
         assert_eq!(ruler_step(1000.0), 0.1);
+    }
+
+    #[test]
+    fn scroll_bar_only_when_there_is_more_to_see() {
+        for (window, minutes) in [(1360.0, 40), (1920.0, 40), (1111.0, 7), (900.0, 1)] {
+            let mut v = ViewState {
+                visible_w: window,
+                ..Default::default()
+            };
+            let long = minutes * 60 * SECOND;
+            v.zoom_to_fit(long);
+            assert!(v.content_width(long) as f64 <= window, "fits: no bar");
+            v.pps *= 1.5;
+            assert!(v.content_width(long) as f64 > window, "zoomed in: bar");
+            v.pps /= 1.5;
+            v.visible_w = window - 100.0;
+            assert!(v.content_width(long) as f64 > v.visible_w, "narrower: bar");
+        }
+    }
+
+    #[test]
+    fn red_line_behind_the_lane_names_is_not_in_view() {
+        let v = ViewState::default();
+        assert!(v.in_view(500.0, 300.0, 1000.0));
+        assert!(v.in_view(300.0 + LABEL_W, 300.0, 1000.0));
+        assert!(!v.in_view(301.0, 300.0, 1000.0));
+        assert!(!v.in_view(1301.0, 300.0, 1000.0));
     }
 
     #[test]
@@ -938,16 +1036,16 @@ mod tests {
             }
             // The handles work on the picture and on its linked sound.
             for lane in [Lane::Video, Lane::Audio] {
-                let y = lane_top(lane) + LANE_H / 2.0;
+                let y = lane_top(TITLES_H, lane) + LANE_H / 2.0;
                 assert_eq!(fade_at(&m, &v, a - 1.0, y), Some((id, Side::Start, true)));
                 assert_eq!(fade_at(&m, &v, b + 1.0, y), Some((id, Side::End, true)));
             }
-            let y = lane_top(Lane::Music) + LANE_H / 2.0;
+            let y = lane_top(TITLES_H, Lane::Music) + LANE_H / 2.0;
             assert_eq!(fade_at(&m, &v, a, y), None);
         }
         // The middle of the clip is still the clip.
         let v = ViewState::default();
-        let y = lane_top(Lane::Video) + 5.0;
+        let y = lane_top(TITLES_H, Lane::Video) + 5.0;
         assert_eq!(fade_at(&m, &v, v.x_of(5 * SECOND), y), None);
     }
 }
