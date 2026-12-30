@@ -259,7 +259,7 @@ impl VidCutWindow {
         header.pack_start(&text_button(
             "♥ Donate",
             "vc.donate",
-            "Support VidCut: opens the Ko-fi page in your web browser",
+            "Support Ward's Video Editor: opens the Ko-fi page in your web browser",
         ));
         let export_button = text_button(
             "Export MP4…",
@@ -431,7 +431,7 @@ impl VidCutWindow {
 
         let window = gtk::ApplicationWindow::builder()
             .application(app)
-            .title("VidCut")
+            .title("Ward's Video Editor")
             .default_width(1360)
             .default_height(780)
             .titlebar(&header)
@@ -2323,7 +2323,7 @@ fn settings_button() -> gtk::MenuButton {
     let app = gio::Menu::new();
     app.append(Some("Check for updates…"), Some("vc.check-updates"));
     let menu = gio::Menu::new();
-    menu.append_section(Some(&format!("VidCut {}", env!("CARGO_PKG_VERSION"))), &app);
+    menu.append_section(Some(&format!("Ward's Video Editor {}", env!("CARGO_PKG_VERSION"))), &app);
     let popover = gtk::PopoverMenu::from_model(Some(&menu));
     gtk::MenuButton::builder()
         .label("Settings")

@@ -202,7 +202,7 @@ pub struct Transition {
 }
 
 impl Transition {
-    /// An effect this version doesn't know (from a newer VidCut) is a fade.
+    /// An effect this version doesn't know (from a newer version) is a fade.
     pub fn about(&self) -> &'static TransitionKind {
         TRANSITIONS
             .iter()
@@ -211,7 +211,7 @@ impl Transition {
     }
 }
 
-/// `None` for an unknown look (from a newer VidCut).
+/// `None` for an unknown look (from a newer version).
 pub fn find_look(key: &str) -> Option<&'static Look> {
     LOOKS.iter().find(|l| l.key == key)
 }

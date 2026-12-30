@@ -24,9 +24,9 @@ impl VidCutWindow {
     pub(super) fn ask_claude(&self) {
         self.show_form(Form {
             title: "Ask Claude",
-            about: "What would you like to know about VidCut?",
+            about: "What would you like to know about Ward's Video Editor?",
             example: "For example: How do I make the music fade out at the end?",
-            steps: "This is free. VidCut copies your text together with its help, and opens the \
+            steps: "This is free. The editor copies your text together with its help, and opens the \
                     Claude website in your web browser. There:\n\
                     1. Sign in if it asks. A free Claude account is enough.\n\
                     2. Click in the message box, then press Ctrl+V or middle-click to paste.\n\
@@ -37,21 +37,21 @@ impl VidCutWindow {
                     ask::question(typed),
                     ask::CLAUDE_URL.to_string(),
                     "✓ Copied. Now paste it into Claude with Ctrl+V or a middle click. \
-                     Keep VidCut open until you have pasted it.",
+                     Keep the editor open until you have pasted it.",
                 )
             },
         });
     }
 
-    /// Opens the page for posting an idea to the maker of VidCut.
+    /// Opens the page for posting an idea to the maker of Ward's Video Editor.
     pub(super) fn request_feature(&self) {
         self.show_form(Form {
             title: "Request a feature",
-            about: "What would you like VidCut to do?",
+            about: "What would you like Ward's Video Editor to do?",
             example: "For example: I want to turn a video that was filmed sideways.",
-            steps: "Your request is a message to the maker of VidCut, who decides what gets \
-                    added. It doesn't change VidCut.\n\n\
-                    VidCut opens its requests page on GitHub in your web browser, with your \
+            steps: "Your request is a message to the maker of Ward's Video Editor, who decides what gets \
+                    added. It doesn't change the editor.\n\n\
+                    The editor opens its requests page on GitHub in your web browser, with your \
                     text filled in. Sign in if it asks (a GitHub account is free), then click \
                     the green button there to post it. Everyone can read what you post.",
             button: "Post a request…",
@@ -154,7 +154,7 @@ impl VidCutWindow {
                     // The page's plain address: the text is copied already.
                     let address = page.split('?').next().unwrap_or(&page);
                     result.set_label(&format!(
-                        "✓ Copied. VidCut could not open a web browser ({e}). Open one \
+                        "✓ Copied. The editor could not open a web browser ({e}). Open one \
                          yourself, go to {address} and paste it there."
                     ));
                 }

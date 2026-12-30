@@ -1567,10 +1567,10 @@ impl Model {
     /// `file.sources`, read again, in the same order.
     pub fn from_file(file: &ProjectFile, sources: Vec<Source>) -> EditResult<Model> {
         if file.format != PROJECT_FORMAT {
-            return Err("This is not a VidCut project.".into());
+            return Err("This is not a project from Ward's Video Editor.".into());
         }
         if file.version > PROJECT_VERSION {
-            return Err("This project was saved by a newer VidCut.".into());
+            return Err("This project was saved by a newer version.".into());
         }
         if sources.len() != file.sources.len() {
             return Err("Some files of this project could not be read.".into());

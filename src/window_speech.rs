@@ -131,7 +131,7 @@ impl VidCutWindow {
             match low {
                 None => "The music no longer gets quieter under speech.",
                 Some(_) if !model.speech_ready() => {
-                    "The music will get quieter under speech as soon as VidCut has read the \
+                    "The music will get quieter under speech as soon as the editor has read the \
                      sound (it does that while playback is paused)."
                 }
                 Some(_) if dips => {
@@ -139,7 +139,7 @@ impl VidCutWindow {
                      Choose the menu item again to change how much, or to turn it off."
                 }
                 Some(_) => {
-                    "VidCut hears no talking on the Audio track next to this music yet. If your \
+                    "The editor hears no talking on the Audio track next to this music yet. If your \
                      speech is an MP3, drag it up to the Audio track."
                 }
             }

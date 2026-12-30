@@ -372,7 +372,7 @@ impl VidCutWindow {
                 _ => None,
             };
             let Some(still) = still else {
-                wait.set_text("VidCut could not read this picture.");
+                wait.set_text("The editor could not read this picture.");
                 return;
             };
             wait.set_visible(false);

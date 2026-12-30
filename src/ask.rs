@@ -1,4 +1,4 @@
-//! The texts behind Help ▸ Ask Claude… and Help ▸ Request a feature…. VidCut
+//! The texts behind Help ▸ Ask Claude… and Help ▸ Request a feature…. The editor
 //! itself sends nothing: the user pastes or posts them in the web browser, so
 //! no key or paid plan is needed.
 
@@ -13,22 +13,22 @@ const REQUESTS_URL: &str = "https://github.com/Triqstr/vidcut/issues/new";
 /// The longest link used to fill in GitHub's page; longer ones are refused.
 const MAX_LINK: usize = 6000;
 
-/// The question for Claude, with VidCut's how-tos in it. The question is also
+/// The question for Claude, with the editor's how-tos in it. The question is also
 /// at the end, because it is easy to lose after so much text.
 pub fn question(typed: &str) -> String {
     let typed = typed.trim();
     format!(
-        "I use VidCut {version}, a simple video editor for Linux.
+        "I use Ward's Video Editor {version}, a simple video editor for Linux.
 
 My question:
 {typed}
 
-Please answer my question about VidCut, using its help text below.
+Please answer my question about Ward's Video Editor, using its help text below.
 - Give short numbered steps in plain words, with the exact names of the buttons, menus and keys. I may be new to video editing.
 - Only use what is in the help text. Don't make up buttons or menus, or take them from other video editors.
-- If the help text shows no way to do it, say so. Suggest a way around it if there is one, and tell me I can choose Help ▸ Request a feature… in VidCut.
+- If the help text shows no way to do it, say so. Suggest a way around it if there is one, and tell me I can choose Help ▸ Request a feature… in the editor.
 
-===== VidCut's help text =====
+===== Help text of Ward's Video Editor =====
 
 {help}
 ===== End of the help text =====
@@ -44,7 +44,7 @@ My question again:
 /// A feature request as it is posted.
 pub fn request(typed: &str) -> String {
     format!(
-        "{}\n\n(Feature request from VidCut {})\n",
+        "{}\n\n(Feature request from Ward's Video Editor {})\n",
         typed.trim(),
         env!("CARGO_PKG_VERSION")
     )

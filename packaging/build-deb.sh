@@ -40,7 +40,7 @@ Section: video
 Priority: optional
 Homepage: https://github.com/Triqstr/vidcut
 Description: simple video editor for MP4 video and MP3 audio
- VidCut imports MP4 video and MP3 audio, lets you separate a video's
+ Ward's Video Editor imports MP4 video and MP3 audio, lets you separate a video's
  sound from its picture, cut, delete sections, close the gaps, and
  export the result as an MP4 file.
 CONTROL
