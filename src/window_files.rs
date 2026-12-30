@@ -36,7 +36,7 @@ impl VidCutWindow {
 
     // ----- Automatic saving -----
 
-    /// Where an edit that was never saved is kept, in case VidCut is closed
+    /// Where an edit that was never saved is kept, in case the editor is closed
     /// by accident or the computer stops.
     fn recovery_path() -> PathBuf {
         glib::user_data_dir().join("vidcut").join("unsaved.vidcut")
@@ -93,7 +93,7 @@ impl VidCutWindow {
         let dialog = gtk::AlertDialog::builder()
             .message("Restore your unsaved project?")
             .detail(
-                "VidCut closed last time with a project that was never saved. \
+                "Ward's Video Editor closed last time with a project that was never saved. \
                  You can bring it back and save it now.",
             )
             .buttons(["Throw it away", "Restore"])
@@ -134,7 +134,7 @@ impl VidCutWindow {
         let mark = if inner.dirty.get() { "• " } else { "" };
         inner
             .window
-            .set_title(Some(&format!("{mark}{name} – VidCut")));
+            .set_title(Some(&format!("{mark}{name} – Ward's Video Editor")));
     }
 
     /// Asks before throwing away unsaved changes; runs `then` if the user agrees.
@@ -171,7 +171,7 @@ impl VidCutWindow {
 
     fn project_filters() -> (gio::ListStore, gtk::FileFilter) {
         let filter = gtk::FileFilter::new();
-        filter.set_name(Some("VidCut projects"));
+        filter.set_name(Some("Ward's Video Editor projects"));
         filter.add_pattern(&format!("*.{PROJECT_EXT}"));
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         filters.append(&filter);
@@ -337,7 +337,7 @@ impl VidCutWindow {
     fn load_project(&self, path: &Path) -> Result<Model, String> {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let file: ProjectFile =
-            serde_json::from_str(&text).map_err(|_| "This is not a VidCut project.".to_string())?;
+            serde_json::from_str(&text).map_err(|_| "This is not a project from Ward's Video Editor.".to_string())?;
         let dir = path.parent().unwrap_or(Path::new("."));
         let mut sources = Vec::new();
         let mut missing = Vec::new();

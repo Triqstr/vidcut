@@ -45,7 +45,7 @@ impl VidCutWindow {
             let picture = match read {
                 Ok(Ok(picture)) => picture,
                 Ok(Err(e)) => return this.set_status(&e),
-                Err(_) => return this.set_status("VidCut could not read this picture."),
+                Err(_) => return this.set_status("The editor could not read this picture."),
             };
             // Something was edited in the meantime.
             if this.inner.model.borrow().freeze_at(t) != Ok((id, place)) {

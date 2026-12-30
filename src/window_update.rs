@@ -1,8 +1,8 @@
-//! Settings ▸ Check for updates: finds a newer VidCut, downloads its .deb
+//! Settings ▸ Check for updates: finds a newer version, downloads its .deb
 //! and installs it (the system asks for the password), then offers a restart.
 //!
 //! Downloads use `curl` and installing uses `pkexec apt-get install`, so no
-//! password or token is ever stored in VidCut.
+//! password or token is ever stored in the editor.
 
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -89,12 +89,12 @@ impl VidCutWindow {
             };
             let found = match ran {
                 Ran::Missing => Err((
-                    "VidCut needs curl to check for updates".to_string(),
+                    "Ward's Video Editor needs curl to check for updates".to_string(),
                     "Install it with:  sudo apt install curl".to_string(),
                 )),
                 // curl's code 22: the server answered "not found" or similar.
                 Ran::Done { code: 22, .. } => Err((
-                    "No VidCut release was found".to_string(),
+                    "No release of Ward's Video Editor was found".to_string(),
                     "There is no release to download yet, or the download page \
                      isn't public."
                         .to_string(),
@@ -114,9 +114,9 @@ impl VidCutWindow {
                 }
                 Ok(r) if !update::is_newer(&r.version, update::CURRENT) => {
                     BUSY.with(|b| b.set(false));
-                    this.set_status("VidCut is up to date.");
+                    this.set_status("Ward's Video Editor is up to date.");
                     this.tell(
-                        "VidCut is up to date",
+                        "Ward's Video Editor is up to date",
                         &format!("You have version {}, the newest.", update::CURRENT),
                     );
                 }
@@ -146,14 +146,14 @@ impl VidCutWindow {
             detail.push_str(&update::short_notes(&r.notes));
         }
         let dialog = gtk::AlertDialog::builder()
-            .message(format!("VidCut {} is available", r.version))
+            .message(format!("Ward's Video Editor {} is available", r.version))
             .detail(detail)
             .buttons(["Not now", "Install"])
             .cancel_button(0)
             .default_button(1)
             .modal(true)
             .build();
-        self.set_status(&format!("VidCut {} is available.", r.version));
+        self.set_status(&format!("Ward's Video Editor {} is available.", r.version));
         let w = self.weak();
         dialog.choose(
             Some(&self.inner.window),
@@ -205,7 +205,7 @@ impl VidCutWindow {
         let part = file.with_extension("part");
         let part_str = part.to_string_lossy().to_string();
 
-        status(&format!("Downloading VidCut {}…", r.version));
+        status(&format!("Downloading Ward's Video Editor {}…", r.version));
         let ran = run(&[
             "curl",
             "--fail",
@@ -223,7 +223,7 @@ impl VidCutWindow {
             Ran::Done { code: 0, .. } => {}
             Ran::Missing => {
                 return Err(Some((
-                    "VidCut needs curl to download updates".to_string(),
+                    "Ward's Video Editor needs curl to download updates".to_string(),
                     "Install it with:  sudo apt install curl".to_string(),
                 )));
             }
@@ -242,7 +242,7 @@ impl VidCutWindow {
         if let Some(this) = Self::from_weak(w) {
             this.autosave();
         }
-        status(&format!("Installing VidCut {}…", r.version));
+        status(&format!("Installing Ward's Video Editor {}…", r.version));
         let file_str = file.to_string_lossy().to_string();
         let ran = run(&["pkexec", "apt-get", "install", "-y", &file_str]).await;
         match ran {
@@ -269,10 +269,10 @@ impl VidCutWindow {
     }
 
     fn offer_restart(&self, version: &str) {
-        self.set_status(&format!("VidCut {version} is installed."));
+        self.set_status(&format!("Ward's Video Editor {version} is installed."));
         let dialog = gtk::AlertDialog::builder()
-            .message(format!("VidCut {version} is installed"))
-            .detail("Restart VidCut to start using it. Your project is saved first.")
+            .message(format!("Ward's Video Editor {version} is installed"))
+            .detail("Restart Ward's Video Editor to start using it. Your project is saved first.")
             .buttons(["Later", "Restart now"])
             .cancel_button(0)
             .default_button(1)
@@ -290,11 +290,11 @@ impl VidCutWindow {
         );
     }
 
-    /// Saves, closes, and starts the new VidCut a moment later (only one
-    /// VidCut can run at a time, so the old one has to be gone first).
+    /// Saves, closes, and starts the new version a moment later (only one
+    /// copy can run at a time, so the old one has to be gone first).
     fn restart(&self) {
         // A saved project is saved; a never-saved one goes to the safe copy,
-        // which the new VidCut offers to restore.
+        // which the new version offers to restore.
         self.autosave();
         let exe = Path::new("/usr/bin/vidcut");
         let exe = if exe.exists() {
@@ -309,7 +309,7 @@ impl VidCutWindow {
         }
         if let Err(e) = cmd.spawn() {
             self.show_error(
-                "Couldn't restart VidCut",
+                "Couldn't restart Ward's Video Editor",
                 &format!("Please start it again yourself. ({e})"),
             );
             return;
@@ -319,12 +319,12 @@ impl VidCutWindow {
     }
 }
 
-/// The message when VidCut can't install by itself: the command to run.
+/// The message when the editor can't install by itself: the command to run.
 fn manual_install(file: &Path, why: &str) -> (String, String) {
     (
         "Please finish the update in a terminal".to_string(),
         format!(
-            "VidCut downloaded the update but couldn't install it: {why}\n\n\
+            "The editor downloaded the update but couldn't install it: {why}\n\n\
              Open a terminal and run:\n\nsudo apt install {}",
             file.display()
         ),

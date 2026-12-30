@@ -1,11 +1,15 @@
-# VidCut
+# Ward's Video Editor
 
-> **Alpha.** The main editing features work, but VidCut is young, changes often
+> **Alpha.** The main editing features work, but it is young, changes often
 > and has had few users, so expect bugs. Keep copies of your `.vidcut` project
 > files, and watch your exported MP4 all the way through before you delete
 > anything you used to make it.
 
 A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
+
+**It used to be called VidCut.** Only the name has changed. The package, the
+`vidcut` command and the `.vidcut` project files keep their old names, so your
+projects still open and updates still work.
 
 ## What it does
 
@@ -64,9 +68,9 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
 | If the box slips off: drag it back over the thing, then let it follow again from the red line | Menu ▸ Follow from here | Shift+C |
 | Make the selected box a circle or oval, or a normal box again | Menu ▸ Round box / normal box | |
 | How-tos for every feature | Help | F1 |
-| Ask Claude how to do something: VidCut copies your question with its how-tos and opens the Claude website, where you paste it (a free account is enough) | Help ▸ Ask Claude… | |
-| Send an idea for a new feature to the maker of VidCut: opens the requests page on GitHub with your text filled in (needs a free GitHub account) | Help ▸ Request a feature… | |
-| Check for a newer VidCut and install it | Settings ▸ Check for updates… | |
+| Ask Claude how to do something: the editor copies your question with its how-tos and opens the Claude website, where you paste it (a free account is enough) | Help ▸ Ask Claude… | |
+| Send an idea for a new feature to the maker of Ward's Video Editor: opens the requests page on GitHub with your text filled in (needs a free GitHub account) | Help ▸ Request a feature… | |
+| Check for a newer version and install it | Settings ▸ Check for updates… | |
 | Clear selection and marks | | Esc |
 
 ## Saving and exporting
@@ -75,12 +79,12 @@ A simple video editor for Linux, written in Rust with GTK 4 and GStreamer.
   video and audio files and the edit. Ctrl+Shift+S saves a copy under a new name.
 - After the first save, every change is **saved automatically** about 2 seconds
   later and when you close. A project that was never saved is kept in a safe
-  copy (`~/.local/share/vidcut/unsaved.vidcut`); if VidCut closes unexpectedly,
+  copy (`~/.local/share/vidcut/unsaved.vidcut`); if the editor closes unexpectedly,
   it offers to restore it at the next start.
 - Closing or opening another project with unsaved changes asks: Save, Close
   without saving, or Cancel.
 - **Open…** (Ctrl+O) reopens a project. If you moved the video files, put them
-  next to the project file and VidCut finds them there. `vidcut myedit.vidcut`
+  next to the project file and the editor finds them there. `vidcut myedit.vidcut`
   also opens a project.
 - **Export MP4…** (Ctrl+E) writes the finished video: H.264 picture and AAC
   sound, at the size and frame rate of the first video clip (or, with only
@@ -95,9 +99,9 @@ everything it needs:
 
     sudo apt install ./vidcut_0.22.2_amd64.deb
 
-VidCut then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
+Ward's Video Editor then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 
-To update later, click **Settings ▸ Check for updates…** in VidCut. It looks
+To update later, click **Settings ▸ Check for updates…** in the editor. It looks
 for the newest release on GitHub, downloads its `.deb`, asks for your password
 to install it, and then restarts.
 
@@ -132,12 +136,12 @@ The package lands in `target/`.
 
 ## Project status
 
-VidCut is in **alpha**. That means:
+Ward's Video Editor is in **alpha**. That means:
 
 - The features listed above work, but only a few people (mostly the author)
   have used it, so there are probably bugs no one has found yet.
 - New features are added often, and things may still change.
-- Version numbers start with **0** (for example 0.22.2) until VidCut reaches
+- Version numbers start with **0** (for example 0.22.2) until it reaches
   1.0. Before 1.0, an update may change how things work.
 
 Goals before 1.0:
@@ -150,7 +154,7 @@ Goals before 1.0:
    space (today they keep their place in time and may need moving by hand).
 4. A long stretch of real use with no freezes or crashes.
 
-**Backing up your work.** VidCut never changes your video, sound or picture
+**Backing up your work.** The editor never changes your video, sound or picture
 files; it only reads them. Your edit lives in the `.vidcut` project file, which
 is saved automatically, so copy it somewhere safe (or use Ctrl+Shift+S to save
 a copy under a new name) before a big change. A project that was never saved is
@@ -159,12 +163,12 @@ too, because the project file only points to them.
 
 **Reporting bugs.** Please open an issue on GitHub Issues for
 [Triqstr/vidcut](https://github.com/Triqstr/vidcut/issues). Say what you did,
-what you expected and what happened, and give the VidCut version
+what you expected and what happened, and give the version
 (`apt policy vidcut` shows it).
 
-## Support VidCut
+## Support Ward's Video Editor
 
-VidCut is free. If it is useful to you, you can support it on [Ko-fi](https://ko-fi.com/futureflow). There is also a **♥ Donate** button at the top of the window.
+Ward's Video Editor is free. If it is useful to you, you can support it on [Ko-fi](https://ko-fi.com/futureflow). There is also a **♥ Donate** button at the top of the window.
 
 ## How this was made
 
@@ -174,6 +178,6 @@ Bug reports and code reviews are welcome.
 
 ## License
 
-VidCut is free software under the [MIT License](LICENSE): anyone may use,
+Ward's Video Editor is free software under the [MIT License](LICENSE): anyone may use,
 change and share it, as long as the copyright and license text stay with it.
 It comes with no warranty.

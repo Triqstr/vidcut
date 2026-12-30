@@ -2,7 +2,7 @@
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-vidcut-project">
     <sub-class-of type="application/json"/>
-    <comment>VidCut project</comment>
+    <comment>Ward's Video Editor project</comment>
     <glob pattern="*.vidcut"/>
     <icon name="io.github.triqstr.VidCut"/>
   </mime-type>

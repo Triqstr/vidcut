@@ -1,4 +1,4 @@
-# Builds VidCut and runs its tests on GitHub's computers after each push.
+# Builds Ward's Video Editor and runs its tests on GitHub's computers after each push.
 # Results: https://github.com/Triqstr/vidcut/actions
 name: Rust
 
@@ -24,7 +24,7 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
-    - name: Install the libraries VidCut needs
+    - name: Install the libraries the editor needs
       run: |
         sudo apt-get update
         sudo apt-get install -y build-essential pkg-config libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libges-1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav fonts-dejavu-core xvfb xauth

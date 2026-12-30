@@ -42,7 +42,7 @@ fn main() -> glib::ExitCode {
         win.present();
         win.offer_recovery();
     });
-    // `vidcut clip.mp4 song.mp3` or "Open with VidCut" imports the files.
+    // `vidcut clip.mp4 song.mp3` or "Open with Ward's Video Editor" imports the files.
     app.connect_open(|app, files, _hint| {
         let win = window::VidCutWindow::new(app);
         win.present();

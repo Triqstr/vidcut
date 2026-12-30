@@ -1,9 +1,9 @@
-//! Finding a newer VidCut: reads the newest release from the download page
+//! Finding a newer version: reads the newest release from the download page
 //! and picks the .deb package for this computer.
 
 use serde::Deserialize;
 
-/// Where VidCut asks for the newest version: the latest GitHub release.
+/// Where the editor asks for the newest version: the latest GitHub release.
 /// To get updates from somewhere else, change this line (or, for testing,
 /// set the environment variable `VIDCUT_UPDATE_URL`).
 pub const RELEASES_URL: &str = "https://api.github.com/repos/Triqstr/vidcut/releases/latest";
@@ -58,7 +58,7 @@ pub fn deb_arch() -> &'static str {
 /// Reads the release description and picks the package for `arch`.
 pub fn parse_release(json: &str, arch: &str) -> Result<Release, String> {
     let r: GhRelease = serde_json::from_str(json)
-        .map_err(|_| "The download page sent something VidCut doesn't understand.".to_string())?;
+        .map_err(|_| "The download page sent something the editor doesn't understand.".to_string())?;
     let version = r.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
     if parse_version(&version).is_none() {
         return Err(format!(
@@ -125,7 +125,7 @@ mod tests {
 
     const SAMPLE: &str = r#"{
         "tag_name": "v0.12.0",
-        "name": "VidCut 0.12.0",
+        "name": "Ward's Video Editor 0.12.0",
         "body": "Faster export.",
         "assets": [
             {"name": "vidcut-source.tar.gz", "browser_download_url": "https://example.com/src"},

@@ -386,7 +386,7 @@ impl VidCutWindow {
             ),
             Some(Lost::Gone(t)) => (
                 format!(
-                    "VidCut lost sight of it at {}, so the box waits there. If you still see it, \
+                    "The editor lost sight of it at {}, so the box waits there. If you still see it, \
                      {again}. If it is gone, choose Hide box from here.",
                     format_time(t)
                 ),
@@ -394,7 +394,7 @@ impl VidCutWindow {
             ),
             Some(Lost::Between(from, to)) => (
                 format!(
-                    "The box follows it, but VidCut could not see it from {} to {}: the box waits \
+                    "The box follows it, but the editor could not see it from {} to {}: the box waits \
                      there. If you do see it, {again}.",
                     format_time(from),
                     format_time(to)

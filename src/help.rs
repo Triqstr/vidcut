@@ -25,7 +25,7 @@ pub const TOPICS: &[Topic] = &[
 2. Pick MP4 videos, MP3 sound files, or JPG, PNG or WebP pictures. You can pick several at once.
 3. Each file is added to the end of its track.
 
-You can also open files from your file manager with VidCut, or drag them onto it.
+You can also open files from your file manager with Ward's Video Editor, or drag them onto it.
 
 <b>The tracks</b>
 • <b>Titles</b>: words shown over the video.
@@ -218,7 +218,7 @@ Select it and choose <b>Menu ▸ Break up group</b> (Ctrl+Shift+G).",
 4. Choose <b>Menu ▸ Match volume to reference</b>.
 Each changed clip shows how much, for example “(+6.0 dB)”, and its waveform grows or shrinks.
 
-VidCut ignores pauses and silence when measuring, and won't raise a clip so far that its loudest part distorts (the status line tells you if that happened).
+The editor ignores pauses and silence when measuring, and won't raise a clip so far that its loudest part distorts (the status line tells you if that happened).
 
 <b>Set a volume by hand</b>
 Select clips and choose <b>Menu ▸ Volume…</b> (or press V). Drag the slider, tick <b>Mute</b> for no sound, or click <b>Normal</b> to reset.",
@@ -406,13 +406,13 @@ A photo or video with another shape than your finished video has black bars. Dra
 <b>Cover something that moves, by itself</b>
 1. Put the red line where the thing first appears.
 2. Choose <b>Menu ▸ Cover and follow…</b> (or press C).
-3. Drag a box around the thing, a little bigger than the thing itself. VidCut goes through the video and the box follows it, also when it gets bigger or smaller.
+3. Drag a box around the thing, a little bigger than the thing itself. The editor goes through the video and the box follows it, also when it gets bigger or smaller.
 4. Play it to check, all the way through, before you share the video.
 
 • The box hides when the thing leaves the picture, and comes back with it.
-• When VidCut can't see the thing (something is in front of it, or it turned around), the box waits at the last place. VidCut tells you where that happened and puts the red line there.
+• When the editor can't see the thing (something is in front of it, or it turned around), the box waits at the last place. The editor tells you where that happened and puts the red line there.
 • If the box slips off, stop there, drag it back over the thing and choose <b>Menu ▸ Follow from here</b> (Shift+C). Everything before that stays as it was.
-• The mouse pointer in a screen recording works too, also when it turns into a hand or a text cursor. Start where the pointer rests for a moment, and draw the box close around it. In a blurry recording, or where the pointer passes over a moving video, VidCut can lose it: check extra carefully.
+• The mouse pointer in a screen recording works too, also when it turns into a hand or a text cursor. Start where the pointer rests for a moment, and draw the box close around it. In a blurry recording, or where the pointer passes over a moving video, the editor can lose it: check extra carefully.
 • To follow it only for a while, mark that part with I and O first, with the red line inside it.
 • It works best with things that keep their look, such as text, signs and logos. A plain area with no edges or details can't be followed. In a list with names that are nearly the same, check extra carefully.
 • Do your cutting, speed changes and zooming first. The box doesn't move along when you change those later.
@@ -421,7 +421,7 @@ A photo or video with another shape than your finished video has black bars. Dra
 This is for when following by itself doesn't work.
 1. Put the red line where the thing first appears and drag the box over it.
 2. Move the red line on to where the thing has moved (play, or use the arrow keys or comma/period).
-3. Drag the box over it again. VidCut remembers where the box was at each moment and glides it smoothly in between.
+3. Drag the box over it again. The editor remembers where the box was at each moment and glides it smoothly in between.
 4. Repeat wherever the thing changes direction or speed. Dragging again at the same moment just corrects that spot.
 Play it back to check, and drag again wherever it slips.
 
@@ -454,9 +454,9 @@ A box only appears on the picture while the red line is inside its time. Boxes a
 • <b>Open…</b> (Ctrl+O) opens a saved project.
 A project remembers where your video and sound files are: keep them, because it doesn't copy them. If you move them, keep them in the same folder as the project.
 <b>Automatic saving</b>
-Once a project has been saved, every change is saved into it automatically about 2 seconds later, and again when you close VidCut. (Ctrl+Z still undoes changes while VidCut is open.)
-A project that was never saved is kept in a safe copy instead. If VidCut is closed by accident or the computer stops, VidCut offers to restore it next time you start it.
-When you close or open another project with unsaved changes, VidCut asks: <b>Save</b>, <b>Close without saving</b>, or <b>Cancel</b>.
+Once a project has been saved, every change is saved into it automatically about 2 seconds later, and again when you close the editor. (Ctrl+Z still undoes changes while the editor is open.)
+A project that was never saved is kept in a safe copy instead. If the editor is closed by accident or the computer stops, it offers to restore it next time you start it.
+When you close or open another project with unsaved changes, the editor asks: <b>Save</b>, <b>Close without saving</b>, or <b>Cancel</b>.
 A • in the window title means there are changes not saved yet.
 
 <b>Make the finished video</b>
@@ -466,49 +466,49 @@ A • in the window title means there are changes not saved yet.
 The video uses the size of your first video clip.",
     },
     Topic {
-        title: "Updating VidCut",
+        title: "Updating Ward's Video Editor",
         actions: &["check-updates"],
-        body: "<b>Get the newest VidCut</b>
+        body: "<b>Get the newest version</b>
 1. Click <b>Settings</b> at the top, then <b>Check for updates…</b>
-2. If a newer version is out, VidCut says what's new. Click <b>Install</b>.
-3. VidCut downloads it, and your computer asks for your password to install it.
+2. If a newer version is out, the editor says what's new. Click <b>Install</b>.
+3. The editor downloads it, and your computer asks for your password to install it.
 4. Click <b>Restart now</b>. Your project is saved first and opens again.
 
-If you are already up to date, VidCut says so. The version you have is shown at the top of the Settings menu.
+If you are already up to date, the editor says so. The version you have is shown at the top of the Settings menu.
 
 <b>If it doesn't work</b>
-• “No VidCut release was found”: there is nothing to download yet, or the download page isn't public.
-• “Please finish the update in a terminal”: copy the command VidCut shows into a terminal.
-• Updates are downloaded with <b>curl</b>. If VidCut says it is missing, run <b>sudo apt install curl</b>.",
+• “No release of Ward's Video Editor was found”: there is nothing to download yet, or the download page isn't public.
+• “Please finish the update in a terminal”: copy the command the editor shows into a terminal.
+• Updates are downloaded with <b>curl</b>. If the editor says it is missing, run <b>sudo apt install curl</b>.",
     },
     Topic {
         title: "Asking Claude",
         actions: &["ask-claude"],
-        body: "Claude is an AI assistant on the web. It can explain how to do something in VidCut. It costs nothing extra: a free Claude account is enough.
+        body: "Claude is an AI assistant on the web. It can explain how to do something in Ward's Video Editor. It costs nothing extra: a free Claude account is enough.
 
 <b>Ask how to do something</b>
 1. Choose <b>Help ▸ Ask Claude…</b>
-2. Type your question and click <b>Copy and open Claude</b> (or press Ctrl+Enter). VidCut copies your question together with these how-tos, and opens the Claude website in your web browser.
+2. Type your question and click <b>Copy and open Claude</b> (or press Ctrl+Enter). The editor copies your question together with these how-tos, and opens the Claude website in your web browser.
 3. Sign in if it asks.
 4. Click in the message box, paste with Ctrl+V or a middle click, then press Enter.
 
-Keep VidCut open until you have pasted, and don't select other text before that: a middle click pastes what you selected last. A long text can show up as a small box in the message instead of as words; that is fine.
+Keep the editor open until you have pasted, and don't select other text before that: a middle click pastes what you selected last. A long text can show up as a small box in the message instead of as words; that is fine.
 
 <b>Good to know</b>
-• VidCut itself sends nothing. Claude gets only what you paste: your text, VidCut's version number and these how-tos. Your videos and projects are not in it.
+• The editor itself sends nothing. Claude gets only what you paste: your text, the editor's version number and these how-tos. Your videos and projects are not in it.
 • Claude can make mistakes. If a button or menu it names isn't there, look in these how-tos.",
     },
     Topic {
         title: "Requesting a feature",
         actions: &["request-feature"],
-        body: "Is there something VidCut can't do yet? You can ask for it.
+        body: "Is there something Ward's Video Editor can't do yet? You can ask for it.
 
 1. Choose <b>Help ▸ Request a feature…</b>
-2. Type your idea and click <b>Post a request…</b> (or press Ctrl+Enter). VidCut opens its requests page on GitHub in your web browser, with your text filled in.
+2. Type your idea and click <b>Post a request…</b> (or press Ctrl+Enter). The editor opens its requests page on GitHub in your web browser, with your text filled in.
 3. Sign in if it asks. A GitHub account is free.
 4. Click the green button on that page to post it. Nothing is posted before you do that.
 
-A request is only a message to the maker of VidCut, who decides what gets added. It doesn't change VidCut. If the feature is made, it comes with an update.
+A request is only a message to the maker of Ward's Video Editor, who decides what gets added. It doesn't change the editor. If the feature is made, it comes with an update.
 
 Everyone can read what you post, so leave out anything private.",
     },
@@ -519,7 +519,7 @@ Everyone can read what you post, so leave out anything private.",
 
 Hover the mouse over any button to see what it does and its key.
 
-VidCut is free. If it is useful to you, click <b>♥ Donate</b> at the top to open its Ko-fi page in your web browser.",
+Ward's Video Editor is free. If it is useful to you, click <b>♥ Donate</b> at the top to open its Ko-fi page in your web browser.",
     },
 ];
 
@@ -560,7 +560,7 @@ pub fn show(parent: &gtk::Window, topic: usize) {
     content.append(&gtk::Separator::new(gtk::Orientation::Vertical));
     content.append(&stack);
     let window = gtk::Window::builder()
-        .title("VidCut Help")
+        .title("Ward's Video Editor Help")
         .transient_for(parent)
         .default_width(820)
         .default_height(560)

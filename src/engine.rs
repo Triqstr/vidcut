@@ -698,7 +698,7 @@ impl Export {
         }
         if !model.speech_ready() {
             return Err(
-                "VidCut is still reading the sound to find where someone talks, so it can \
+                "The editor is still reading the sound to find where someone talks, so it can \
                  lower the music there. Try again in a moment."
                     .into(),
             );
