@@ -632,6 +632,43 @@ impl Engine {
 const H264_ENCODERS: &[&str] = &["x264enc", "openh264enc", "vah264enc", "vaapih264enc"];
 const AAC_ENCODERS: &[&str] = &["fdkaacenc", "avenc_aac", "voaacenc", "faac"];
 
+/// How many blocks of near silence an AAC encoder puts before the real sound,
+/// to the nearest whole block (1024 samples, about 1/45 second). Nothing in
+/// the MP4 tells players to skip them, so all the sound would come late.
+fn aac_lead_in(encoder: &str) -> u32 {
+    match encoder {
+        "fdkaacenc" | "voaacenc" => 2,
+        _ => 1,
+    }
+}
+
+/// Leaves out an AAC encoder's lead-in, and moves the rest earlier by as much,
+/// so that the sound in the MP4 is in step with the picture.
+fn trim_lead_in(encoder: &gst::Element, blocks: u32) {
+    let Some(pad) = encoder.static_pad("src") else {
+        return;
+    };
+    // Blocks left out so far, and the time they took.
+    let trimmed = Mutex::new((0, gst::ClockTime::ZERO));
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let Some(buffer) = info.buffer_mut() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let mut trimmed = trimmed.lock().unwrap();
+        if trimmed.0 < blocks {
+            trimmed.0 += 1;
+            trimmed.1 += buffer.duration().unwrap_or_default();
+            return gst::PadProbeReturn::Drop;
+        }
+        let earlier = |t: Option<gst::ClockTime>| t.map(|t| t.saturating_sub(trimmed.1));
+        let (pts, dts) = (earlier(buffer.pts()), earlier(buffer.dts()));
+        let buffer = buffer.make_mut();
+        buffer.set_pts(pts);
+        buffer.set_dts(dts);
+        gst::PadProbeReturn::Ok
+    });
+}
+
 /// The first encoder from `names` that is installed. Its rank is raised if
 /// needed, because the MP4 writer skips encoders ranked "none" (like avenc_aac).
 fn first_available(names: &[&'static str]) -> Option<&'static str> {
@@ -729,6 +766,15 @@ impl Export {
                 _ => {}
             }
         });
+
+        // The encoders are there already, since set_render_settings.
+        for element in pipeline.iterate_recurse().into_iter().flatten() {
+            if let Some(name) = element.factory().map(|f| f.name())
+                && AAC_ENCODERS.contains(&name.as_str())
+            {
+                trim_lead_in(&element, aac_lead_in(&name));
+            }
+        }
 
         pipeline
             .set_state(gst::State::Playing)
@@ -2555,6 +2601,26 @@ mod tests {
         let sound = waveform(&gst::glib::filename_to_uri(&out, None).unwrap()).unwrap();
         std::fs::remove_file(&out).ok();
         (light, sound)
+    }
+
+    /// The second clip is almost silent, so the sound must drop exactly where
+    /// the picture changes clips: at 2 seconds.
+    #[test]
+    fn exported_sound_is_in_step_with_the_picture() {
+        let _ges = init();
+        let mut e = Engine::new();
+        let mut m = Model::new();
+        let v = m.add_source(e.probe(&media("sample.mp4")).unwrap()); // 2 s
+        m.append(v).unwrap();
+        let second = m.append(v).unwrap();
+        m.set_volumes(&[(second, 0.01)]).unwrap();
+        let loud = export_and_measure(&m, "in-step").1.rms;
+        let full = loud[50];
+        let drop = (50..loud.len()).find(|&b| loud[b] < full / 2.0).unwrap();
+        let late = drop as f64 / BLOCKS_PER_SECOND as f64 - 2.0;
+        assert!(late.abs() < 0.021, "the sound is {late} s late");
+        // The very start isn't lost either.
+        assert!(loud[2] > full * 0.8, "{} of {full}", loud[2]);
     }
 
     /// Fades must land at the right moment on any piece of a file and at
