@@ -749,29 +749,18 @@ impl Export {
             .set_mode(ges::PipelineFlags::RENDER)
             .map_err(|e| e.to_string())?;
 
-        // Good quality at a sensible speed.
-        pipeline.connect_deep_element_added(|_, _, element| {
-            let name = element.factory().map(|f| f.name().to_string());
-            match name.as_deref() {
-                Some("x264enc") => {
-                    element.set_property_from_str("pass", "quant");
-                    element.set_property("quantizer", 20u32);
-                    element.set_property_from_str("speed-preset", "faster");
-                }
-                Some("avenc_aac" | "fdkaacenc" | "voaacenc")
-                    if element.find_property("bitrate").is_some() =>
-                {
-                    element.set_property_from_str("bitrate", "192000");
-                }
-                _ => {}
-            }
-        });
-
         // The encoders are there already, since set_render_settings.
         for element in pipeline.iterate_recurse().into_iter().flatten() {
-            if let Some(name) = element.factory().map(|f| f.name())
-                && AAC_ENCODERS.contains(&name.as_str())
-            {
+            let Some(name) = element.factory().map(|f| f.name()) else {
+                continue;
+            };
+            if name == "x264enc" {
+                // Good quality at a sensible speed.
+                element.set_property_from_str("pass", "quant");
+                element.set_property("quantizer", 20u32);
+                element.set_property_from_str("speed-preset", "faster");
+            } else if AAC_ENCODERS.contains(&name.as_str()) {
+                element.set_property_from_str("bitrate", "192000");
                 trim_lead_in(&element, aac_lead_in(&name));
             }
         }
@@ -1934,6 +1923,46 @@ mod tests {
         assert!(near(written.duration, m.duration()), "{}", written.duration);
         let f = written.video.unwrap();
         assert_eq!((f.width, f.height, f.fps_n, f.fps_d), (160, 120, 25, 1));
+    }
+
+    /// A running export must be using the quality we chose, not what the
+    /// encoders do when nobody tells them anything (a blurry 2048 kbit/s).
+    #[test]
+    fn export_uses_the_chosen_quality() {
+        let _ges = init();
+        let mut m = Model::new();
+        let v = m.add_source(Engine::new().probe(&media("sample.mp4")).unwrap());
+        m.append(v).unwrap();
+        let out = std::env::temp_dir().join(format!("vidcut-quality-{}.mp4", std::process::id()));
+        let export = Export::start(&m, &out).unwrap();
+
+        // Ask the encoders inside the running export for their settings.
+        let encoder = |names: &[&str]| {
+            export
+                .pipeline()
+                .iterate_recurse()
+                .into_iter()
+                .flatten()
+                .find(|e| e.factory().is_some_and(|f| names.contains(&f.name().as_str())))
+                .expect("the export has an encoder")
+        };
+        let setting = |encoder: &gst::Element, name: &str| {
+            let value = encoder.property_value(name);
+            value.serialize().unwrap().to_string()
+        };
+        let picture = encoder(H264_ENCODERS);
+        let sound = encoder(AAC_ENCODERS);
+
+        // The quality number only exists in x264enc, the one we try first.
+        if picture.factory().unwrap().name() == "x264enc" {
+            assert_eq!(setting(&picture, "pass"), "quant");
+            assert_eq!(setting(&picture, "quantizer"), "20");
+            assert_eq!(setting(&picture, "speed-preset"), "faster");
+        }
+        assert_eq!(setting(&sound, "bitrate"), "192000");
+
+        drop(export);
+        std::fs::remove_file(&out).ok();
     }
 
     #[test]
