@@ -755,9 +755,13 @@ impl Export {
                 continue;
             };
             if name == "x264enc" {
-                // Good quality at a sensible speed.
-                element.set_property_from_str("pass", "quant");
-                element.set_property("quantizer", 20u32);
+                // Steady quality at a sensible speed and file size.
+                element.set_property_from_str("pass", "qual");
+                element.set_property("quantizer", 23u32);
+                // Here the bitrate (kbit/s) is only an upper limit. The
+                // default of 2048 would hold the quality back; much more than
+                // this marks the file as too demanding for older players.
+                element.set_property("bitrate", 50_000u32);
                 element.set_property_from_str("speed-preset", "faster");
             } else if AAC_ENCODERS.contains(&name.as_str()) {
                 element.set_property_from_str("bitrate", "192000");
@@ -1955,8 +1959,10 @@ mod tests {
 
         // The quality number only exists in x264enc, the one we try first.
         if picture.factory().unwrap().name() == "x264enc" {
-            assert_eq!(setting(&picture, "pass"), "quant");
-            assert_eq!(setting(&picture, "quantizer"), "20");
+            assert_eq!(setting(&picture, "pass"), "qual");
+            assert_eq!(setting(&picture, "quantizer"), "23");
+            // The upper limit, high enough not to hold the quality back.
+            assert_eq!(setting(&picture, "bitrate"), "50000");
             assert_eq!(setting(&picture, "speed-preset"), "faster");
         }
         assert_eq!(setting(&sound, "bitrate"), "192000");
