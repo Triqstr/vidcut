@@ -162,9 +162,16 @@ impl Engine {
             } else {
                 (30, 1)
             };
+            // The size as it is seen: phones store upright videos on their
+            // side, with a note to turn them.
+            let (width, height) = if on_its_side(v) {
+                (v.height(), v.width())
+            } else {
+                (v.width(), v.height())
+            };
             VideoFormat {
-                width: v.width(),
-                height: v.height(),
+                width,
+                height,
                 fps_n,
                 fps_d,
             }
@@ -722,6 +729,13 @@ impl Export {
             gst_pbutils::EncodingVideoProfile::builder(&gst::Caps::builder("video/x-h264").build())
                 .preset_name(video_enc)
                 .presence(0)
+                // Colours as 4:2:0, the only kind that plays everywhere.
+                // Titles and cover boxes would make it 4:4:4 otherwise.
+                .restriction(
+                    &gst::Caps::builder("video/x-raw")
+                        .field("format", gst::List::new(["I420", "NV12", "YV12"]))
+                        .build(),
+                )
                 .build(),
         )
         .add_profile(
@@ -1376,6 +1390,14 @@ fn crop_picture(
     Ok(())
 }
 
+/// Whether a video or photo has a note to turn it a quarter when shown.
+fn on_its_side(v: &gst_pbutils::DiscovererVideoInfo) -> bool {
+    v.tags().is_some_and(|tags| {
+        tags.get::<gst::tags::ImageOrientation>()
+            .is_some_and(|o| o.get().ends_with("rotate-90") || o.get().ends_with("rotate-270"))
+    })
+}
+
 /// Width / height as the picture is seen (its pixels may not be square).
 fn display_shape(v: &gst_video::VideoInfo) -> f64 {
     let par = v.par();
@@ -1969,6 +1991,111 @@ mod tests {
 
         drop(export);
         std::fs::remove_file(&out).ok();
+    }
+
+    /// A phone stores an upright video on its side, with a note to turn it.
+    /// The finished video must be upright too, without black bars.
+    #[test]
+    fn upright_phone_video_stays_upright() {
+        let _ges = init();
+        let mut m = Model::new();
+        let phone = Engine::new().probe(&media("turned.mp4")).unwrap(); // stored as 160 x 96
+        let f = phone.video.unwrap();
+        assert_eq!((f.width, f.height), (96, 160), "when opened");
+        let phone = m.add_source(phone);
+        m.append(phone).unwrap();
+
+        let f = export_to_temp(&m, "upright").video.unwrap();
+        assert_eq!((f.width, f.height), (96, 160), "when exported");
+
+        // The test video's lowest stripe blinks, from edge to edge. With black
+        // bars around the picture, the corners would always be dark.
+        let corners = export_and_look(&m, "upright-corners", |buf, stride, w, h| {
+            [4, w - 5].map(|x| buf[(h - 5) * stride + x] > 128)
+        });
+        assert!(corners.contains(&[true, true]), "black bars");
+    }
+
+    /// Many TVs, phones and browsers only play the colour format 4:2:0.
+    /// Every kind of edit must be exported that way.
+    #[test]
+    fn every_export_has_colours_that_play_everywhere() {
+        use crate::model::Side;
+        let _ges = init();
+        type Edit = fn(&mut Model, u64);
+        let edits: [(&str, Edit); 7] = [
+            ("plain", |_, _| {}),
+            ("fade", |m, id| {
+                m.set_transition(&[id], Side::Start, Some("fade")).unwrap()
+            }),
+            ("wipe", |m, id| {
+                m.set_transition(&[id], Side::End, Some("wipe")).unwrap()
+            }),
+            ("look", |m, id| m.set_look(&[id], Some("sepia")).unwrap()),
+            ("box", |m, _| {
+                m.add_box(CoverBox {
+                    id: 0,
+                    x: 0.2,
+                    y: 0.2,
+                    w: 0.3,
+                    h: 0.3,
+                    color: 0xffffff,
+                    round: false,
+                    start: 0,
+                    end: Some(SECOND),
+                    keys: Vec::new(),
+                })
+                .unwrap();
+            }),
+            ("title", |m, _| {
+                m.add_title(Title {
+                    text: "Hello".into(),
+                    duration: SECOND,
+                    ..Default::default()
+                })
+                .unwrap();
+            }),
+            ("photo", |m, _| {
+                let photo = Engine::new().probe(&media("wide.jpg")).unwrap();
+                let photo = m.add_source(photo);
+                m.append(photo).unwrap();
+            }),
+        ];
+        let mut wrong = Vec::new();
+        for (name, edit) in edits {
+            let mut m = Model::new();
+            let v = m.add_source(Engine::new().probe(&media("sample.mp4")).unwrap());
+            let id = m.append(v).unwrap();
+            edit(&mut m, id);
+            let colours = exported_colours(&m, name);
+            if colours != "4:2:0" {
+                wrong.push(format!("{name}: {colours}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// The colour format of an export, such as "4:2:0".
+    fn exported_colours(m: &Model, tag: &str) -> String {
+        let out = std::env::temp_dir().join(format!("vidcut-c-{tag}-{}.mp4", std::process::id()));
+        let export = Export::start(m, &out).unwrap();
+        let msg = export
+            .pipeline()
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(60),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .expect("export finished in time");
+        assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
+        drop(export);
+        let uri = gst::glib::filename_to_uri(&out, None).unwrap();
+        let asset = ges::UriClipAsset::request_sync(&uri).unwrap();
+        let caps = asset.info().video_streams()[0].caps().unwrap();
+        std::fs::remove_file(&out).ok();
+        let colours = caps.structure(0).unwrap().get::<String>("chroma-format");
+        colours.unwrap_or_else(|_| format!("unknown: {caps}"))
     }
 
     #[test]
