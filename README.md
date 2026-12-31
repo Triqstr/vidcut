@@ -97,7 +97,7 @@ Download the `.deb` file from the [newest release](https://github.com/Triqstr/vi
 open a terminal in the folder you saved it in, and install it; apt pulls in
 everything it needs:
 
-    sudo apt install ./vidcut_0.22.2_amd64.deb
+    sudo apt install ./vidcut_0.22.3_amd64.deb
 
 Ward's Video Editor then appears in the menu under Multimedia. Remove it with `sudo apt remove vidcut`.
 
@@ -141,7 +141,7 @@ Ward's Video Editor is in **alpha**. That means:
 - The features listed above work, but only a few people (mostly the author)
   have used it, so there are probably bugs no one has found yet.
 - New features are added often, and things may still change.
-- Version numbers start with **0** (for example 0.22.2) until it reaches
+- Version numbers start with **0** (for example 0.22.3) until it reaches
   1.0. Before 1.0, an update may change how things work.
 
 Goals before 1.0:
